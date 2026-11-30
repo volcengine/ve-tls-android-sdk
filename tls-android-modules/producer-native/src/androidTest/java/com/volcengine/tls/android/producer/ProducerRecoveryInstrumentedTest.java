@@ -1,6 +1,7 @@
 package com.volcengine.tls.android.producer;
 
 import android.app.Application;
+import android.os.Build;
 import android.os.SystemClock;
 
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -17,17 +18,24 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
+import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -39,6 +47,155 @@ import java.util.zip.CRC32;
 
 /** Loopback transport with fake credentials; exercises Java -> JNI -> C -> HTTP. */
 public final class ProducerRecoveryInstrumentedTest extends TestCase {
+    public void testPersistentDnsFailureRecoversWithoutResubmission() throws Exception {
+        UnknownHostException dnsFailure = androidResolverFailure();
+        try (TestServer server = new TestServer((attempt, headers, body) -> 200)) {
+            File dir = testDir();
+            File actualDir = new File(ProcessUtil.rewritePersistentPath(dir.getAbsolutePath(),
+                    ProcessUtil.getCurrentProcessName()));
+            File checkpoint = new File(actualDir, "checkpoint");
+            DnsFailureTransport transport = DnsFailureTransport.install();
+            LogProducerClient client = null;
+            LogProducerClient reopened = null;
+            BlockingQueue<LogProducerResult> results = new LinkedBlockingQueue<>();
+            try {
+                transport.fail(server.server.getLocalPort(), dnsFailure);
+                client = new LogProducerClient(dnsRecoveryConfig(server, dir), results::add);
+                client.addLog(event("dns-A"), 1);
+                client.addLog(event("dns-B"), 1);
+                client.addLog(event("dns-C"), 1);
+                assertTrue("DNS failure must outlast the bounded request retry budget",
+                        transport.failures.await(15, TimeUnit.SECONDS));
+                assertNull("accepted records must remain pending during DNS failure", results.poll());
+                assertEquals("offline requests must not reach the loopback server", 0, server.requests.get());
+                assertTrue("accepted records must be present in the WAL",
+                        new File(actualDir, "seg-000001.log").length() > 0);
+                awaitCheckpoint(checkpoint, 0, 0);
+
+                // The same live producer delivers the records already accepted above.
+                transport.restore();
+                Map<String, LogProducerResult> delivered =
+                        assertSuccessfulResultsAndBodies(server, results, "dns-A", "dns-B", "dns-C");
+                long firstId = Long.MAX_VALUE;
+                long lastId = 0;
+                Set<Long> logIds = new HashSet<>();
+                for (LogProducerResult result : delivered.values()) {
+                    assertTrue("duplicate log ID", logIds.add(result.getStartId()));
+                    firstId = Math.min(firstId, result.getStartId());
+                    lastId = Math.max(lastId, result.getEndId());
+                }
+                assertEquals("admitted event IDs must be contiguous", 2, lastId - firstId);
+                awaitCheckpoint(checkpoint, lastId, 0);
+                stop(client);
+                client = null;
+                assertEquals(3, server.requests.get());
+                assertNull("unexpected first-generation callback", results.poll());
+                assertNull("unexpected first-generation request", server.requestBodies.poll());
+
+                BlockingQueue<LogProducerResult> reopenedResults = new LinkedBlockingQueue<>();
+                reopened = new LogProducerClient(dnsRecoveryConfig(server, dir), reopenedResults::add);
+                reopened.updateEndpoint(server.endpoint(), "cn-beijing", "recovery-test");
+                reopened.addLog(event("dns-reopen-probe"), 1);
+                LogProducerResult probe = assertResultAndBody(server, reopenedResults, "dns-reopen-probe", 200);
+                assertTrue("probe must receive a new ID", probe.getStartId() > lastId);
+                awaitCheckpoint(checkpoint, probe.getEndId(), 0);
+                stop(reopened);
+                reopened = null;
+                assertEquals("reopening must not replay acknowledged events", 4, server.requests.get());
+                assertNull("unexpected reopened callback", reopenedResults.poll());
+                assertNull("unexpected reopened request", server.requestBodies.poll());
+                server.assertHealthy();
+            } finally {
+                transport.restore();
+                if (reopened != null) stop(reopened);
+                if (client != null) stop(client);
+                deleteTestDir(dir);
+            }
+        }
+    }
+
+    private static LogProducerConfig dnsRecoveryConfig(TestServer server, File dir) {
+        return recoveryGapConfig(server, dir, LogProducerConfig.PersistentDurability.BUFFERED_WAL)
+                .setMaxBufferLimit(64 * 1024 * 1024)
+                .setPersistentMaxBytes(256 * 1024 * 1024)
+                .setPersistentMaxSegments(32).setPersistentMaxFileCount(32)
+                .setPersistentMaxFileSize(8 * 1024 * 1024);
+    }
+
+    private static UnknownHostException androidResolverFailure() throws Exception {
+        // Larger than MAXDNAME: Android's resolver rejects this before constructing a DNS query.
+        // The unique name avoids InetAddress's negative cache, which drops the original cause.
+        StringBuilder host = new StringBuilder("dns-test-").append(System.nanoTime());
+        for (int i = 0; i < 2048; i++) host.append('a');
+        host.append(".invalid.");
+        try {
+            InetAddress.getByName(host.toString());
+            throw new AssertionError("overlong resolver name unexpectedly succeeded");
+        } catch (UnknownHostException failure) {
+            assertNotNull("Android resolver exception must retain its original cause", failure.getCause());
+            assertEquals(Build.VERSION.SDK_INT < 21 ? "libcore.io.GaiException" : "android.system.GaiException",
+                    failure.getCause().getClass().getName());
+            return failure;
+        }
+    }
+
+    /** Injects only the selected loopback port; other HTTP URLs use the original Android handler. */
+    private static final class DnsFailureTransport extends URLStreamHandler {
+        private static DnsFailureTransport installed;
+        private final URL originalContext;
+        private volatile FailureRule rule;
+        private CountDownLatch failures;
+
+        private DnsFailureTransport() throws Exception {
+            originalContext = new URL("http://127.0.0.1/");
+            URL.setURLStreamHandlerFactory(protocol -> "http".equals(protocol) ? this : null);
+        }
+
+        static synchronized DnsFailureTransport install() throws Exception {
+            if (installed == null) installed = new DnsFailureTransport();
+            return installed;
+        }
+
+        void fail(int port, UnknownHostException failure) {
+            failures = new CountDownLatch(3);
+            rule = new FailureRule(port, failure, failures);
+        }
+
+        void restore() {
+            rule = null;
+        }
+
+        @Override protected int getDefaultPort() {
+            return originalContext.getDefaultPort();
+        }
+
+        @Override protected URLConnection openConnection(URL url) throws IOException {
+            return openConnection(url, null);
+        }
+
+        @Override protected URLConnection openConnection(URL url, Proxy proxy) throws IOException {
+            FailureRule current = rule;
+            if (current != null && "127.0.0.1".equals(url.getHost()) && current.port == url.getPort()) {
+                current.failures.countDown();
+                throw current.failure;
+            }
+            URL original = new URL(originalContext, url.toExternalForm());
+            return proxy == null ? original.openConnection() : original.openConnection(proxy);
+        }
+
+        private static final class FailureRule {
+            final int port;
+            final UnknownHostException failure;
+            final CountDownLatch failures;
+
+            FailureRule(int port, UnknownHostException failure, CountDownLatch failures) {
+                this.port = port;
+                this.failure = failure;
+                this.failures = failures;
+            }
+        }
+    }
+
     public void testPersistentRetriesBeyondRequestBudget() throws Exception {
         try (TestServer server = new TestServer((attempt, headers, body) -> attempt < 3 ? 503 : 200)) {
             File dir = testDir();

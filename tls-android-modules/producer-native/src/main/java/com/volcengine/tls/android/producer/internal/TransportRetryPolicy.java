@@ -5,6 +5,7 @@ import java.io.InterruptedIOException;
 import java.io.FileNotFoundException;
 import java.net.MalformedURLException;
 import java.net.ProtocolException;
+import java.net.UnknownHostException;
 import java.net.UnknownServiceException;
 import java.security.GeneralSecurityException;
 import java.util.IdentityHashMap;
@@ -26,6 +27,7 @@ public final class TransportRetryPolicy {
         }
 
         IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>();
+        Throwable wrapper = null;
         Throwable current = failure;
         boolean sawRetryableIo = false;
         for (int depth = 0; current != null; depth++) {
@@ -36,7 +38,13 @@ public final class TransportRetryPolicy {
                 break;
             }
 
-            if (isTerminal(current)) {
+            // Android attaches this hidden RuntimeException to a failed host lookup.
+            // Keep walking its causes so a terminal error still takes precedence.
+            String causeClass = current.getClass().getName();
+            boolean androidResolverCause = wrapper instanceof UnknownHostException
+                    && ("android.system.GaiException".equals(causeClass)
+                        || "libcore.io.GaiException".equals(causeClass));
+            if (!androidResolverCause && isTerminal(current)) {
                 return false;
             }
             if (current instanceof IOException) {
@@ -45,6 +53,7 @@ public final class TransportRetryPolicy {
             }
 
             try {
+                wrapper = current;
                 current = current.getCause();
             } catch (Throwable ignored) {
                 return false;
