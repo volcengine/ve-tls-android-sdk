@@ -1,3 +1,6 @@
+## 2.1.8
+- 优化 Android DNS 解析失败后的重试。DNS 恢复后，Producer 可按现有退避策略继续发送保留在 WAL 中的日志。
+
 ## 2.1.7
 - 新增异步 `LogProducerClient.open`，在 native Producer 就绪后回调，并自动恢复待发 WAL。
 - 支持使用 `producerId` 绑定旧 WAL 目录。首次绑定后，同一个 App 的不同进程可在原持有者退出后仅凭 ID 接管，沿用持久化 ACK。
