@@ -1,5 +1,7 @@
 package com.volcengine.tls.android.producer.internal;
 
+import android.system.GaiException;
+
 import org.junit.Test;
 
 import java.io.EOFException;
@@ -32,6 +34,35 @@ public class TransportRetryPolicyTest {
         assertTrue(TransportRetryPolicy.isRetryable(new EOFException("eof")));
         assertTrue(TransportRetryPolicy.isRetryable(new InterruptedIOException("interrupted io")));
         assertTrue(TransportRetryPolicy.isRetryable(new IOException("certificate validation text")));
+    }
+
+    @Test
+    public void androidResolverFailureWrappedByUnknownHostIsRetryable() {
+        UnknownHostException dns = new UnknownHostException("unresolved");
+        dns.initCause(new GaiException(null));
+
+        assertTrue(TransportRetryPolicy.isRetryable(dns));
+        assertTrue(TransportRetryPolicy.isRetryable(new IOException(dns)));
+    }
+
+    @Test
+    public void legacyAndroidResolverFailureWrappedByUnknownHostIsRetryable() {
+        UnknownHostException dns = new UnknownHostException("unresolved");
+        dns.initCause(new libcore.io.GaiException());
+
+        assertTrue(TransportRetryPolicy.isRetryable(dns));
+    }
+
+    @Test
+    public void resolverExceptionDoesNotOverrideTerminalCauses() {
+        UnknownHostException permissionDenied = new UnknownHostException("unresolved");
+        permissionDenied.initCause(new GaiException(new SecurityException("denied")));
+        UnknownHostException unexpected = new UnknownHostException("unresolved");
+        unexpected.initCause(new IllegalArgumentException("invalid host"));
+
+        assertFalse(TransportRetryPolicy.isRetryable(permissionDenied));
+        assertFalse(TransportRetryPolicy.isRetryable(unexpected));
+        assertFalse(TransportRetryPolicy.isRetryable(new GaiException(null)));
     }
 
     @Test
