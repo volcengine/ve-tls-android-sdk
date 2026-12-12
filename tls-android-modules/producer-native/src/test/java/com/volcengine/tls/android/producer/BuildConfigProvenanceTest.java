@@ -7,6 +7,6 @@ import org.junit.Test;
 public class BuildConfigProvenanceTest {
     @Test
     public void cSdkCommitIsPinned() {
-        assertEquals("736d953c306c4f6e447600dda6132f62b8290903", BuildConfig.VE_TLS_C_SDK_COMMIT);
+        assertEquals("65ae8d7911d9a8618f69b0ae464eea9db149b484", BuildConfig.VE_TLS_C_SDK_COMMIT);
     }
 }

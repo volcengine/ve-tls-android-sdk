@@ -14,9 +14,11 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -95,6 +97,143 @@ public class LogProducerClientBridgeTest {
         client.addLog(new Log());
         assertTrue(bridge.createInputSnapshot.isRetryTransientHttpResponses());
         assertThrows(IllegalStateException.class, () -> config.setRetryTransientHttpResponses(false));
+    }
+
+    @Test
+    public void rewriteLogTimeToSendTimeIsOptInAndFrozenAtCreation() {
+        LogProducerConfig config = new LogProducerConfig()
+                .setEndpoint("https://tls-cn-beijing.volces.com")
+                .setRegion("cn-beijing")
+                .setTopicId("topic-id");
+        assertFalse(config.isRewriteLogTimeToSendTime());
+        assertFalse(new ConfigSnapshot(config, "demo").isRewriteLogTimeToSendTime());
+        assertSame(config, config.setRewriteLogTimeToSendTime(true));
+
+        FakeBridge bridge = new FakeBridge();
+        LogProducerClient client = LogProducerClient.forTest(config, bridge, "demo");
+        client.addLog(new Log());
+        assertTrue(bridge.createInputSnapshot.isRewriteLogTimeToSendTime());
+        assertThrows(IllegalStateException.class, () -> config.setRewriteLogTimeToSendTime(false));
+    }
+
+    @Test
+    public void errorCallbackDistinguishesRejectedLogsFromBackgroundInitialization() throws Exception {
+        BlockingQueue<LogProducerError> errors = new LinkedBlockingQueue<>();
+        RetryingBridge bridge = new RetryingBridge(LogProducerInitializationException.Reason.WAL_LEASE_PENDING);
+        ManualCreateRetryExecutor retry = new ManualCreateRetryExecutor();
+        LogProducerClient client = new LogProducerClient(
+                baseValidConfig().setErrorCallback(errors::add).setErrorCallbackThrottleIntervalMs(0),
+                null, "demo", bridge, retry);
+        try {
+            assertSame(bridge.failure, assertThrows(LogProducerInitializationException.class,
+                    () -> client.addLog(new Log())));
+            LogProducerError first = errors.poll(2, TimeUnit.SECONDS);
+            assertTrue(first != null);
+            assertEquals(LogProducerError.Stage.INITIALIZATION, first.getStage());
+            assertEquals(LogProducerError.Disposition.REJECTED, first.getDisposition());
+            assertEquals("WAL_LEASE_PENDING", first.getReason());
+            assertTrue(first.isRetryable());
+            assertEquals(1, first.getAffectedCount());
+
+            assertSame(bridge.failure, assertThrows(LogProducerInitializationException.class,
+                    () -> client.addLog(new Log())));
+            LogProducerError cached = errors.poll(2, TimeUnit.SECONDS);
+            assertTrue(cached != null);
+            assertEquals(first.getReason(), cached.getReason());
+            assertEquals(1, cached.getAffectedCount());
+
+            bridge.failure = new LogProducerInitializationException(
+                    LogProducerInitializationException.Reason.WAL_OPEN_IO_ERROR);
+            retry.runRetry();
+            LogProducerError second = errors.poll(2, TimeUnit.SECONDS);
+            assertTrue(second != null);
+            assertEquals(first.getProducerId(), second.getProducerId());
+            assertEquals("WAL_OPEN_IO_ERROR", second.getReason());
+            assertEquals(0, second.getAffectedCount());
+
+            bridge.failure = null;
+            retry.runRetry();
+            LogProducerError recovered = errors.poll(2, TimeUnit.SECONDS);
+            assertTrue(recovered != null);
+            assertEquals(first.getProducerId(), recovered.getProducerId());
+            assertEquals(LogProducerError.Disposition.INITIALIZATION_RECOVERED, recovered.getDisposition());
+            assertEquals("NATIVE_CREATE_RECOVERED", recovered.getReason());
+            assertEquals(0, recovered.getAffectedCount());
+
+            client.addLog(new Log());
+            assertEquals(1, bridge.addCalls);
+            assertEquals(null, errors.poll(100, TimeUnit.MILLISECONDS));
+        } finally {
+            client.destroyLogProducer();
+            assertTrue(client.awaitDestroy(1000));
+        }
+    }
+
+    @Test
+    public void errorCallbackQueueReportsOverflowWithoutBlockingRejection() throws Exception {
+        CountDownLatch unblock = new CountDownLatch(1);
+        BlockingQueue<LogProducerError> errors = new LinkedBlockingQueue<>();
+        LogProducerClient client = LogProducerClient.forTest(baseValidConfig()
+                .setErrorCallbackThrottleIntervalMs(0)
+                .setErrorCallback(error -> {
+                    errors.add(error);
+                    try {
+                        unblock.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }), new FakeBridge(), "demo");
+        client.destroyLogProducer();
+        try {
+            assertThrows(IllegalStateException.class, () -> client.addLog(new Log()));
+            LogProducerError first = errors.poll(2, TimeUnit.SECONDS);
+            assertTrue(first != null);
+            assertEquals("PRODUCER_CLOSED", first.getReason());
+            for (int i = 0; i < 65; i++) {
+                assertThrows(IllegalStateException.class, () -> client.addLog(new Log()));
+            }
+        } finally {
+            unblock.countDown();
+        }
+        LogProducerError next = errors.poll(2, TimeUnit.SECONDS);
+        assertTrue(next != null);
+        assertEquals(1, next.getSkippedReports());
+    }
+
+    @Test
+    public void errorCallbackThrottleIsIsolatedPerClientAndZeroWithoutCallback() throws Exception {
+        BlockingQueue<LogProducerError> errorsA = new LinkedBlockingQueue<>();
+        BlockingQueue<LogProducerError> errorsB = new LinkedBlockingQueue<>();
+        LogProducerClient clientNoCb = LogProducerClient.forTest(baseValidConfig(), new FakeBridge(), "demo");
+        assertEquals(0L, clientNoCb.getSuppressedErrorCallbackCount());
+
+        LogProducerClient clientA = LogProducerClient.forTest(baseValidConfig()
+                .setRewriteLogTimeToSendTime(true)
+                .setErrorCallback(errorsA::add), new FakeBridge(), "demo");
+        LogProducerClient clientB = LogProducerClient.forTest(baseValidConfig()
+                .setErrorCallback(errorsB::add), new FakeBridge(), "demo");
+
+        clientA.destroyLogProducer();
+        clientB.destroyLogProducer();
+        clientNoCb.destroyLogProducer();
+
+        // Trigger 3 identical PRODUCER_CLOSED errors on clientA -> 1 emitted, 2 suppressed (default 1h).
+        for (int i = 0; i < 3; i++) {
+            assertThrows(IllegalStateException.class, () -> clientA.addLog(new Log()));
+        }
+        LogProducerError firstA = errorsA.poll(2, TimeUnit.SECONDS);
+        assertTrue(firstA != null);
+        assertEquals("PRODUCER_CLOSED", firstA.getReason());
+        assertEquals(0L, firstA.getSuppressedReports());
+        assertEquals(null, errorsA.poll(100, TimeUnit.MILLISECONDS));
+        assertEquals(2L, clientA.getSuppressedErrorCallbackCount());
+
+        // Client B is completely independent and still emits its first PRODUCER_CLOSED immediately.
+        assertThrows(IllegalStateException.class, () -> clientB.addLog(new Log()));
+        LogProducerError firstB = errorsB.poll(2, TimeUnit.SECONDS);
+        assertTrue(firstB != null);
+        assertEquals("PRODUCER_CLOSED", firstB.getReason());
+        assertEquals(0L, clientB.getSuppressedErrorCallbackCount());
     }
 
     @Test
@@ -294,10 +433,12 @@ public class LogProducerClientBridgeTest {
     }
 
     @Test
-    public void explicitOpenReportsRetryableFailureOnceWithoutLeavingARetryBehind() {
+    public void explicitOpenReportsRetryableFailureOnceWithoutLeavingARetryBehind() throws Exception {
         RetryingBridge bridge = new RetryingBridge(LogProducerInitializationException.Reason.WAL_LOCK_BUSY);
         ManualCreateRetryExecutor worker = new ManualCreateRetryExecutor();
-        LogProducerClient client = new LogProducerClient(baseValidConfig(), null, "demo", bridge, worker);
+        BlockingQueue<LogProducerError> reports = new LinkedBlockingQueue<>();
+        LogProducerClient client = new LogProducerClient(
+                baseValidConfig().setErrorCallback(reports::add), null, "demo", bridge, worker);
         List<RuntimeException> failures = new ArrayList<>();
 
         worker.execute(() -> client.openOnWorker(null, Runnable::run, (producer, error) -> {
@@ -309,6 +450,11 @@ public class LogProducerClientBridgeTest {
         assertEquals(Arrays.asList(bridge.failure), failures);
         assertEquals(1, bridge.createCalls);
         assertTrue(worker.delaysMs.isEmpty());
+        LogProducerError report = reports.poll(2, TimeUnit.SECONDS);
+        assertTrue(report != null);
+        assertEquals(LogProducerError.Stage.INITIALIZATION, report.getStage());
+        assertEquals("WAL_LOCK_BUSY", report.getReason());
+        assertEquals(0, report.getAffectedCount());
     }
 
     @Test
