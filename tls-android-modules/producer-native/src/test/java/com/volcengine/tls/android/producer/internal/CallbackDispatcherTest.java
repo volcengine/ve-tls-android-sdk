@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -47,15 +48,16 @@ public class CallbackDispatcherTest {
                 result -> callbackCount.incrementAndGet(),
                 false,
                 command -> {
-                    throw new RejectedExecutionException("reject");
+                    throw new RejectedExecutionException("private-exception-text");
                 });
 
         String stderr = captureStderr(() -> dispatcher.dispatch(
-                0, 200, "req", null, null, 0, 0, false, 1L, 1L, 1L, 1L));
+                2, 503, "req", "sample", "private-response-text", 0, 0, true, 1L, 1L, 1L, 1L));
 
         assertEquals(0, callbackCount.get());
         assertTrue(stderr.contains("main-thread callback dispatch rejected"));
         assertTrue(stderr.contains("RejectedExecutionException"));
+        assertFalse(stderr.contains("private-"));
         assertEquals(1, dispatcher.getDispatchFailureCount());
         assertEquals("main-thread callback dispatch rejected", dispatcher.getLastDispatchFailureMessage());
     }

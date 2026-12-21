@@ -1,7 +1,7 @@
 # Android Producer native dependency
 
 The following notice is from C Core commit
-736d953c306c4f6e447600dda6132f62b8290903. Source paths below refer to that C Core
+65ae8d7911d9a8618f69b0ae464eea9db149b484. Source paths below refer to that C Core
 repository. Android builds bundle LZ4 and disable curl and zlib.
 
 # Third-Party Notices

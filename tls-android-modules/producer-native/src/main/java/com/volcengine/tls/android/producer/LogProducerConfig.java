@@ -6,6 +6,7 @@ import com.volcengine.tls.android.producer.internal.HashKeyValidator;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 public final class LogProducerConfig {
     public enum CompressType {
@@ -32,6 +33,8 @@ public final class LogProducerConfig {
          */
         DROP_NEWEST_SAMPLE
     }
+
+    public static final long DEFAULT_ERROR_CALLBACK_THROTTLE_INTERVAL_MS = TimeUnit.HOURS.toMillis(1);
 
     private static final int RETRY_MAX_ATTEMPTS_MIN = 0;
     private static final int RETRY_MAX_ATTEMPTS_MAX = 50;
@@ -89,6 +92,9 @@ public final class LogProducerConfig {
     private boolean destroyWaitSplitConfigured;
     private boolean callbackFromSenderThread;
     private boolean enableTimeNs;
+    private boolean rewriteLogTimeToSendTime;
+    private LogProducerErrorCallback errorCallback;
+    private long errorCallbackThrottleIntervalMs = DEFAULT_ERROR_CALLBACK_THROTTLE_INTERVAL_MS;
     private final List<String> tagKeys = new ArrayList<>();
     private final List<String> tagValues = new ArrayList<>();
     private boolean frozen;
@@ -719,6 +725,54 @@ public final class LogProducerConfig {
         return this;
     }
 
+    public boolean isRewriteLogTimeToSendTime() {
+        return rewriteLogTimeToSendTime;
+    }
+
+    /**
+     * When enabled, rewrites each KV log's protobuf {@code Log.Time} field to the client's
+     * current Unix send time (and updates request time headers accordingly) in a temporary
+     * send copy on every PutLogs attempt, without modifying persisted WAL frames or business
+     * fields. Disabled by default.
+     */
+    public LogProducerConfig setRewriteLogTimeToSendTime(boolean enabled) {
+        ensureMutable();
+        this.rewriteLogTimeToSendTime = enabled;
+        return this;
+    }
+
+    /**
+     * Registers a process-local listener for exceptional delivery events. Set before constructing
+     * or opening the client.
+     */
+    public LogProducerConfig setErrorCallback(LogProducerErrorCallback callback) {
+        ensureMutable();
+        this.errorCallback = callback;
+        return this;
+    }
+
+    public LogProducerErrorCallback getErrorCallback() {
+        return errorCallback;
+    }
+
+    public long getErrorCallbackThrottleIntervalMs() {
+        return errorCallbackThrottleIntervalMs;
+    }
+
+    /**
+     * Sets the per-client, per-reason throttling window for {@link LogProducerErrorCallback}
+     * in milliseconds. Defaults to {@link #DEFAULT_ERROR_CALLBACK_THROTTLE_INTERVAL_MS} (1 hour).
+     * Pass {@code 0} to disable throttling. Negative values throw {@link IllegalArgumentException}.
+     */
+    public LogProducerConfig setErrorCallbackThrottleIntervalMs(long intervalMs) {
+        ensureMutable();
+        if (intervalMs < 0) {
+            throw new IllegalArgumentException("errorCallbackThrottleIntervalMs must be >= 0");
+        }
+        this.errorCallbackThrottleIntervalMs = intervalMs;
+        return this;
+    }
+
     public LogProducerConfig addTag(String key, String value) {
         ensureMutable();
         if (key == null || value == null) {
@@ -781,6 +835,9 @@ public final class LogProducerConfig {
         if (retryMaxIntervalMs < retryInitialIntervalMs) {
             throw new IllegalArgumentException("retryMaxIntervalMs must be >= retryInitialIntervalMs");
         }
+        if (errorCallbackThrottleIntervalMs < 0) {
+            throw new IllegalArgumentException("errorCallbackThrottleIntervalMs must be >= 0");
+        }
         validatePersistentCapacity();
         if (persistent) {
             requireNonBlank(persistentFilePath, "persistent mode requires persistentFilePath");
@@ -827,6 +884,7 @@ public final class LogProducerConfig {
                 && persistentOverflowPolicy != null
                 && persistentSampleEveryN > 0
                 && persistentBlockTimeoutMs > 0
+                && errorCallbackThrottleIntervalMs >= 0
                 && (!persistent || (!isBlank(persistentFilePath)
                 && persistentMaxFileCount > 0
                 && persistentMaxFileSize > 0

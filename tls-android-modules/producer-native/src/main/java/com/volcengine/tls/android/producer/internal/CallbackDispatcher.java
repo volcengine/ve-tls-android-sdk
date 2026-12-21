@@ -103,9 +103,10 @@ final class CallbackDispatcher {
     private void reportDispatchFailure(String message, Throwable error, LogProducerResult result) {
         dispatchFailureCount.incrementAndGet();
         lastDispatchFailureMessage.set(message);
-        System.err.println("CallbackDispatcher failure: " + message + " result=" + result.getFailureSummary());
-        if (error != null) {
-            error.printStackTrace(System.err);
-        }
+        String failureType = error == null ? "-" : DeliveryErrorDispatcher.safeToken(error.getClass().getSimpleName());
+        String fields = " result=" + result.getCode() + " http=" + Math.max(0, result.getHttpCode())
+                + " requestId=" + DeliveryErrorDispatcher.safeToken(result.getRequestId())
+                + " exception=" + failureType;
+        System.err.println("CallbackDispatcher failure: " + message + fields);
     }
 }

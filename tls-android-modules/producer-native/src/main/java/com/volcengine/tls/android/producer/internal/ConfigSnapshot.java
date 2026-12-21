@@ -48,6 +48,8 @@ public final class ConfigSnapshot {
     private final boolean destroyWaitSplitConfigured;
     private final boolean callbackFromSenderThread;
     private final boolean enableTimeNs;
+    private final boolean rewriteLogTimeToSendTime;
+    private final long errorCallbackThrottleIntervalMs;
     private final String[] tagKeys;
     private final String[] tagValues;
 
@@ -101,6 +103,8 @@ public final class ConfigSnapshot {
             this.destroyWaitSplitConfigured = false;
             this.callbackFromSenderThread = false;
             this.enableTimeNs = false;
+            this.rewriteLogTimeToSendTime = false;
+            this.errorCallbackThrottleIntervalMs = LogProducerConfig.DEFAULT_ERROR_CALLBACK_THROTTLE_INTERVAL_MS;
             this.tagKeys = new String[0];
             this.tagValues = new String[0];
             return;
@@ -155,6 +159,8 @@ public final class ConfigSnapshot {
         this.destroyWaitSplitConfigured = sourceConfig.isDestroyWaitSplitConfigured();
         this.callbackFromSenderThread = sourceConfig.isCallbackFromSenderThread();
         this.enableTimeNs = sourceConfig.isEnableTimeNs();
+        this.rewriteLogTimeToSendTime = sourceConfig.isRewriteLogTimeToSendTime();
+        this.errorCallbackThrottleIntervalMs = sourceConfig.getErrorCallbackThrottleIntervalMs();
         this.sendThreadCount = this.persistent ? 1 : sourceConfig.getSendThreadCount();
         this.tagKeys = new String[sourceConfig.getTagCount()];
         this.tagValues = new String[sourceConfig.getTagCount()];
@@ -352,6 +358,14 @@ public final class ConfigSnapshot {
         return enableTimeNs;
     }
 
+    public boolean isRewriteLogTimeToSendTime() {
+        return rewriteLogTimeToSendTime;
+    }
+
+    public long getErrorCallbackThrottleIntervalMs() {
+        return errorCallbackThrottleIntervalMs;
+    }
+
     public void validateForCreate() {
         requireNonBlank(endpoint, "endpoint is required");
         requireNonBlank(region, "region is required");
@@ -385,6 +399,9 @@ public final class ConfigSnapshot {
         }
         if (persistentBlockTimeoutMs <= 0) {
             throw new IllegalArgumentException("persistentBlockTimeoutMs must be > 0");
+        }
+        if (errorCallbackThrottleIntervalMs < 0) {
+            throw new IllegalArgumentException("errorCallbackThrottleIntervalMs must be >= 0");
         }
         if (persistent) {
             if (isBlank(persistentFilePath)) {

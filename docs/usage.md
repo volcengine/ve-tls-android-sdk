@@ -199,6 +199,16 @@ boolean closed = client.awaitDestroy(6000);
 
 `setCallbackFromSenderThread(false)` 是默认值，callback 通过主线程分发；分发条件不可用时会显式报告失败，不会静默退回 sender 线程。开启 `true` 后 callback 直接运行在 sender 线程，必须保持短小、无阻塞、无重入销毁。callback 中只做轻量状态记录，凭证和完整请求信息不要输出。
 
+### 结构化错误回调与限流
+
+在构造或 `open` 前可通过 `setErrorCallback(LogProducerErrorCallback)` 注册进程内错误监听，用于接收初始化、本地接收、批量发送、重试调度、终态丢弃与 WAL 异常的结构化 `LogProducerError` 事件。回调运行在 SDK 专用后台守护线程，不携带业务日志内容、凭证或本地路径。
+
+为避免断网、服务端故障或磁盘满载时的告警风暴，SDK 默认按“单 client + 7 元组（`stage`、`disposition`、`reason`、`errorCode`、`httpCode`、`nativeCode`、`transportCode`）”执行每小时（`3600000 ms`）至多 1 次回调的限流，最多维护 256 个活跃错误键（LRU 淘汰）。窗口到期后再次触发同类错误时，`LogProducerError.getSuppressedReports()` 会携带上一个窗口内被折叠的次数；调用 `client.getSuppressedErrorCallbackCount()` 可查看当前 client 累计折叠次数。如需调整窗口或关闭限流，可在创建前调用 `setErrorCallbackThrottleIntervalMs(ms)`（传入 `0` 关闭限流）。初始化恢复事件（`INITIALIZATION` / `INITIALIZATION_RECOVERED` / `NATIVE_CREATE_RECOVERED`）不受时间窗口限流影响。
+
+### 发送时间改写（可选）
+
+默认保持日志写入时的原始 `Log.Time`（`setRewriteLogTimeToSendTime(false)`）。当离线缓存、重连或后台恢复导致日志时间戳超过服务端可接受时间窗口时，可在创建前设置 `setRewriteLogTimeToSendTime(true)`。开启后，SDK 在每次实际执行 `PutLogs` 发送前（包括首次发送、重试和 WAL 恢复补传）都会将外发 protobuf 的 `Log.Time` 与批次头 `earliest-log-time` / `latest-log-time` 改写为当前发送时刻；业务写入的 KV 字段不会被修改，建议将业务发生时间保留在独立 KV 字段中。
+
 ## 网络、超时与重试
 
 Producer 负责签名、聚合、压缩、发送和批次级重试。应用不要在 Producer 下方再叠加无法观测的透明 HTTP 重试，否则同一批次可能被重复发送更多次。

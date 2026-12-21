@@ -1,6 +1,7 @@
 package com.volcengine.tls.android.producer;
 
 import com.volcengine.tls.android.producer.BuildConfig;
+import com.volcengine.tls.android.producer.internal.DeliveryErrorDispatcher;
 import com.volcengine.tls.android.producer.internal.NativeHttpBridge;
 import com.volcengine.tls.android.producer.internal.NativeHttpResponse;
 
@@ -11,6 +12,9 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.File;
 import java.io.InputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.MalformedURLException;
 import java.net.ProtocolException;
@@ -19,6 +23,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -104,7 +111,7 @@ public class NativeHttpBridgeTest {
         NativeHttpResponse response = bridge.execute(new NativeHttpBridge.Request(
                 "POST",
                 "https://tls-cn-beijing.volces.com/PutLogs?TopicId=topic-id",
-                "User-Agent: ignored-by-explicit-field\r\nx-tls-bodyrawsize: 10",
+                "User-Agent: ignored-by-explicit-field\r\nx-tls-bodyrawsize: 10\r\nContent-MD5: A1B2C3D4E5F60718293A4B5C6D7E8F90",
                 new byte[] {1, 2, 3},
                 1234,
                 5678,
@@ -120,6 +127,7 @@ public class NativeHttpBridgeTest {
         assertEquals("POST", connection.requestMethod);
         assertEquals("tls-producer", connection.requestProperties.get("User-Agent"));
         assertEquals("10", connection.requestProperties.get("x-tls-bodyrawsize"));
+        assertEquals("A1B2C3D4E5F60718293A4B5C6D7E8F90", connection.requestProperties.get("Content-MD5"));
         assertTrue(connection.doOutput);
         assertArrayEquals(new byte[] {1, 2, 3}, connection.writtenBody.toByteArray());
         assertEquals(0, permissiveFactoryCreations.get());
@@ -189,6 +197,45 @@ public class NativeHttpBridgeTest {
         connection.bodyFailure = new EOFException("response unavailable");
         assertSame(connection.bodyFailure,
                 assertThrows(EOFException.class, () -> bridge.execute(putLogsRequest(url))));
+    }
+
+    @Test
+    public void execute_reportsTransportFailureWithAttemptIdToErrorDispatcher() throws Exception {
+        URL url = new URL("https://example.invalid/PutLogs?TopicId=test-topic");
+        CapturingHttpsURLConnection connection = new CapturingHttpsURLConnection(url);
+        connection.responseFailure = new EOFException("private-headers-truncated");
+        BlockingQueue<LogProducerError> errors = new LinkedBlockingQueue<>();
+        DeliveryErrorDispatcher dispatcher = new DeliveryErrorDispatcher(errors::add, 0L);
+
+        Constructor<NativeHttpBridge> constructor = NativeHttpBridge.class.getDeclaredConstructor(
+                NativeHttpBridge.ConnectionFactory.class,
+                boolean.class,
+                NativeHttpBridge.SocketFactorySupplier.class,
+                NativeHttpBridge.WarningReporter.class,
+                DeliveryErrorDispatcher.class);
+        constructor.setAccessible(true);
+        NativeHttpBridge bridge = constructor.newInstance(
+                (NativeHttpBridge.ConnectionFactory) ignored -> connection,
+                false,
+                null,
+                null,
+                dispatcher);
+
+        Method executeWithAttempt = NativeHttpBridge.class.getDeclaredMethod(
+                "execute", NativeHttpBridge.Request.class, long.class);
+        executeWithAttempt.setAccessible(true);
+        InvocationTargetException thrown = assertThrows(InvocationTargetException.class,
+                () -> executeWithAttempt.invoke(bridge, putLogsRequest(url), 42L));
+        assertSame(connection.responseFailure, thrown.getCause());
+
+        LogProducerError report = errors.poll(2, TimeUnit.SECONDS);
+        assertNotNull(report);
+        assertEquals(LogProducerError.Stage.SEND, report.getStage());
+        assertEquals(LogProducerError.Disposition.UNCONFIRMED, report.getDisposition());
+        assertEquals("http_read_headers_failed", report.getReason());
+        assertEquals("EOFException", report.getErrorCode());
+        assertEquals(42L, report.getAttemptId());
+        assertTrue(report.isRetryable());
     }
 
     private static NativeHttpBridge.Request putLogsRequest(URL url) {

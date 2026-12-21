@@ -1135,6 +1135,310 @@ public final class ProducerRecoveryInstrumentedTest extends TestCase {
         throw new IOException("protobuf varint is too long");
     }
 
+    private static List<Long> decodeLogTimes(byte[] body) throws IOException {
+        List<Long> times = new ArrayList<>();
+        for (byte[] group : protobufBytes(body, 1)) {
+            for (byte[] log : protobufBytes(group, 1)) {
+                ByteArrayInputStream input = new ByteArrayInputStream(log);
+                Long timeValue = null;
+                while (input.available() > 0) {
+                    long tag = readVarint(input);
+                    int wireType = (int) (tag & 7);
+                    int fieldNum = (int) (tag >>> 3);
+                    if (wireType == 0) {
+                        long v = readVarint(input);
+                        if (fieldNum == 1) timeValue = v;
+                    } else if (wireType == 2) {
+                        long len = readVarint(input);
+                        if (input.skip(len) != len) throw new IOException("truncated pb bytes");
+                    } else if (wireType == 1 || wireType == 5) {
+                        int len = wireType == 1 ? 8 : 4;
+                        if (input.skip(len) != len) throw new IOException("truncated pb fixed");
+                    } else {
+                        throw new IOException("unsupported wire type: " + wireType);
+                    }
+                }
+                if (timeValue == null) throw new IOException("missing Log.Time field");
+                times.add(timeValue);
+            }
+        }
+        return times;
+    }
+
+    private static String parseHeaderValue(String headers, String lowerName) {
+        String prefix = lowerName + ":";
+        for (String line : headers.split("\r\n")) {
+            if (line.startsWith(prefix)) {
+                return line.substring(prefix.length()).trim();
+            }
+        }
+        return null;
+    }
+
+    public void testSendTimeRewriteDefaultOffPreservesOriginalTimestamp() throws Exception {
+        long yesterdayMs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        List<String> capturedHeaders = Collections.synchronizedList(new ArrayList<>());
+        List<byte[]> capturedBodies = Collections.synchronizedList(new ArrayList<>());
+        try (TestServer server = new TestServer((attempt, headers, body) -> {
+            capturedHeaders.add(headers);
+            capturedBodies.add(body);
+            return 200;
+        })) {
+            File dir = testDir();
+            File checkpoint = new File(ProcessUtil.rewritePersistentPath(dir.getAbsolutePath(),
+                    ProcessUtil.getCurrentProcessName()), "checkpoint");
+            Completion completion = new Completion();
+            LogProducerConfig config = config(server, dir)
+                    .setPersistentDurability(LogProducerConfig.PersistentDurability.SYNC_WAL)
+                    .setCompressType(LogProducerConfig.CompressType.NONE);
+            assertFalse(config.isRewriteLogTimeToSendTime());
+            LogProducerClient client = new LogProducerClient(config, completion::accept);
+            try {
+                Log item = new Log()
+                        .setLogTime(yesterdayMs)
+                        .putContent("event_id", "rewrite-off-1")
+                        .putContent("time", String.valueOf(yesterdayMs));
+                client.addLog(item, 1);
+                completion.assertSuccess();
+                awaitCheckpoint(checkpoint, completion.result.get().getEndId(), 0);
+                assertEquals(1, capturedHeaders.size());
+                assertEquals(Long.valueOf(yesterdayMs),
+                        Long.valueOf(parseHeaderValue(capturedHeaders.get(0), "earliest-log-time")));
+                assertEquals(Long.valueOf(yesterdayMs),
+                        Long.valueOf(parseHeaderValue(capturedHeaders.get(0), "latest-log-time")));
+                assertEquals(Collections.singletonList(yesterdayMs), decodeLogTimes(capturedBodies.get(0)));
+                assertEquals("rewrite-off-1", decodeLogs(capturedBodies.get(0)).get(0).get("event_id"));
+            } finally {
+                stop(client);
+                deleteTestDir(dir);
+            }
+            server.assertHealthy();
+        }
+    }
+
+    public void testSendTimeRewriteOnUpdatesFirstSendAnd503RetryWithLz4() throws Exception {
+        long yesterdayMs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        long testStartMs = System.currentTimeMillis() - 1000L;
+        char[] big = new char[512];
+        Arrays.fill(big, 'R');
+        String bigPayload = new String(big);
+
+        List<String> capturedHeaders = Collections.synchronizedList(new ArrayList<>());
+        List<byte[]> capturedBodies = Collections.synchronizedList(new ArrayList<>());
+        try (TestServer server = new TestServer((attempt, headers, body) -> {
+            capturedHeaders.add(headers);
+            capturedBodies.add(body);
+            if (attempt == 1) {
+                try {
+                    Thread.sleep(30);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return 503;
+            }
+            return 200;
+        })) {
+            File dir = testDir();
+            File checkpoint = new File(ProcessUtil.rewritePersistentPath(dir.getAbsolutePath(),
+                    ProcessUtil.getCurrentProcessName()), "checkpoint");
+            Completion completion = new Completion();
+            LogProducerConfig config = config(server, dir)
+                    .setPersistentDurability(LogProducerConfig.PersistentDurability.SYNC_WAL)
+                    .setCompressType(LogProducerConfig.CompressType.LZ4)
+                    .setRewriteLogTimeToSendTime(true)
+                    .setRetryMaxAttempts(2)
+                    .setRetryInitialIntervalMs(100)
+                    .setRetryTotalTimeoutMs(5000);
+            LogProducerClient client = new LogProducerClient(config, completion::accept);
+            try {
+                Log item = new Log()
+                        .setLogTime(yesterdayMs)
+                        .putContent("event_id", "rewrite-lz4-1")
+                        .putContent("time", String.valueOf(yesterdayMs))
+                        .putContent("payload", bigPayload);
+                client.addLog(item, 1);
+                completion.assertSuccess();
+                awaitCheckpoint(checkpoint, completion.result.get().getEndId(), 0);
+
+                assertEquals(2, capturedHeaders.size());
+                long t1 = Long.parseLong(parseHeaderValue(capturedHeaders.get(0), "earliest-log-time"));
+                long t1Latest = Long.parseLong(parseHeaderValue(capturedHeaders.get(0), "latest-log-time"));
+                long t2 = Long.parseLong(parseHeaderValue(capturedHeaders.get(1), "earliest-log-time"));
+                long t2Latest = Long.parseLong(parseHeaderValue(capturedHeaders.get(1), "latest-log-time"));
+                assertEquals(t1, t1Latest);
+                assertEquals(t2, t2Latest);
+                assertTrue("first attempt time must be rewritten to send time", t1 >= testStartMs);
+                assertTrue("503 retry must refresh send time", t2 > t1);
+
+                for (int i = 0; i < 2; i++) {
+                    assertEquals("lz4", parseHeaderValue(capturedHeaders.get(i), "x-tls-compresstype"));
+                    long rawSize = Long.parseLong(parseHeaderValue(capturedHeaders.get(i), "x-tls-bodyrawsize"));
+                    assertTrue("lz4 wire size must be smaller than raw size",
+                            capturedBodies.get(i).length > 0 && capturedBodies.get(i).length < rawSize);
+                }
+            } finally {
+                stop(client);
+                deleteTestDir(dir);
+            }
+            server.assertHealthy();
+        }
+    }
+
+    public void testSendTimeRewriteOnResponseLostRetryRefreshesProtobufLogTimeAndPreservesBizFields() throws Exception {
+        long yesterdayMs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        long testStartMs = System.currentTimeMillis() - 1000L;
+        List<Long> decodedTimes = Collections.synchronizedList(new ArrayList<>());
+        List<Map<String, String>> decodedKvs = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger attemptCount = new AtomicInteger();
+
+        try (ServerSocket rawServer = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            AtomicReference<Throwable> serverFailure = new AtomicReference<>();
+            Thread serverThread = new Thread(() -> {
+                for (int i = 0; i < 2; i++) {
+                    try (Socket socket = rawServer.accept()) {
+                        socket.setSoTimeout(5000);
+                        InputStream input = socket.getInputStream();
+                        ByteArrayOutputStream hdr = new ByteArrayOutputStream();
+                        int suffix = 0;
+                        while (suffix != 0x0d0a0d0a) {
+                            int v = input.read();
+                            if (v < 0) throw new IOException("eof reading headers");
+                            hdr.write(v);
+                            suffix = (suffix << 8) | v;
+                        }
+                        String headers = new String(hdr.toByteArray(), "US-ASCII").toLowerCase(Locale.ROOT);
+                        int len = Integer.parseInt(parseHeaderValue(headers, "content-length"));
+                        byte[] body = new byte[len];
+                        int off = 0;
+                        while (off < len) {
+                            int n = input.read(body, off, len - off);
+                            if (n < 0) throw new IOException("eof reading body");
+                            off += n;
+                        }
+                        List<Long> times = decodeLogTimes(body);
+                        List<Map<String, String>> logs = decodeLogs(body);
+                        decodedTimes.add(times.get(0));
+                        decodedKvs.add(logs.get(0));
+                        int n = attemptCount.incrementAndGet();
+                        if (n == 1) {
+                            Thread.sleep(25);
+                        } else {
+                            byte[] ok = ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                                    + "X-Tls-Requestid: req-resp-lost-2\r\nConnection: close\r\n\r\n")
+                                    .getBytes("US-ASCII");
+                            socket.getOutputStream().write(ok);
+                            socket.getOutputStream().flush();
+                        }
+                    } catch (Throwable t) {
+                        serverFailure.compareAndSet(null, t);
+                        return;
+                    }
+                }
+            }, "rewrite-response-lost-server");
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            File dir = testDir();
+            Completion completion = new Completion();
+            LogProducerConfig config = new LogProducerConfig()
+                    .setEndpoint("http://127.0.0.1:" + rawServer.getLocalPort())
+                    .setRegion("cn-beijing").setTopicId("recovery-test")
+                    .setAccessKeyId("test-ak").setAccessKeySecret("test-sk")
+                    .setCompressType(LogProducerConfig.CompressType.NONE)
+                    .setRewriteLogTimeToSendTime(true)
+                    .setPersistent(true)
+                    .setPersistentFilePath(dir.getAbsolutePath())
+                    .setPersistentMaxFileCount(4)
+                    .setPersistentMaxFileSize(1024 * 1024)
+                    .setPersistentMaxLogCount(1024)
+                    .setRetryMaxAttempts(3)
+                    .setRetryInitialIntervalMs(100)
+                    .setRetryTotalTimeoutMs(5000)
+                    .setDestroyFlusherWaitMs(1000)
+                    .setDestroySenderWaitMs(1000);
+            LogProducerClient client = new LogProducerClient(config, completion::accept);
+            try {
+                Log item = new Log()
+                        .setLogTime(yesterdayMs)
+                        .putContent("event_id", "rewrite-resp-lost-1")
+                        .putContent("time", String.valueOf(yesterdayMs));
+                client.addLog(item, 1);
+                completion.assertSuccess();
+                serverThread.join(5000);
+                assertNull("server thread failed: " + serverFailure.get(), serverFailure.get());
+                assertEquals(2, decodedTimes.size());
+                assertTrue(decodedTimes.get(0) >= testStartMs);
+                assertTrue("retry after response loss must refresh Log.Time",
+                        decodedTimes.get(1) > decodedTimes.get(0));
+                assertEquals("rewrite-resp-lost-1", decodedKvs.get(0).get("event_id"));
+                assertEquals("rewrite-resp-lost-1", decodedKvs.get(1).get("event_id"));
+                assertEquals(String.valueOf(yesterdayMs), decodedKvs.get(0).get("time"));
+                assertEquals(String.valueOf(yesterdayMs), decodedKvs.get(1).get("time"));
+            } finally {
+                stop(client);
+                deleteTestDir(dir);
+            }
+        }
+    }
+
+    public void testErrorCallbackThrottlingThroughRealJniNativeAdmissionOverflow() throws Exception {
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch respond = new CountDownLatch(1);
+        BlockingQueue<LogProducerError> errors = new LinkedBlockingQueue<>();
+        Completion completion = new Completion();
+        try (TestServer server = new TestServer((attempt, headers, body) -> {
+            received.countDown();
+            try {
+                if (!respond.await(5, TimeUnit.SECONDS)) throw new IOException("test response not released");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException(interrupted);
+            }
+            return 200;
+        })) {
+            File dir = testDir();
+            File checkpoint = new File(ProcessUtil.rewritePersistentPath(dir.getAbsolutePath(),
+                    ProcessUtil.getCurrentProcessName()), "checkpoint");
+            LogProducerConfig config = config(server, dir)
+                    .setPersistentDurability(LogProducerConfig.PersistentDurability.SYNC_WAL)
+                    .setPersistentMaxRecords(1)
+                    .setRequestTimeoutMs(5000)
+                    .setErrorCallbackThrottleIntervalMs(60_000L)
+                    .setErrorCallback(errors::add);
+            LogProducerClient client = new LogProducerClient(config, completion::accept);
+            try {
+                client.addLog(log(), 1);
+                assertTrue("first request did not arrive", received.await(4, TimeUnit.SECONDS));
+                for (int i = 0; i < 5; i++) {
+                    try {
+                        client.addLog(log(), 1);
+                        fail("WAL quota must reject overflow log #" + i);
+                    } catch (IllegalStateException expected) {
+                        assertEquals("native addLog failed: 2", expected.getMessage());
+                    }
+                }
+                LogProducerError first = errors.poll(4, TimeUnit.SECONDS);
+                assertNotNull(first);
+                assertEquals(LogProducerError.Stage.ADMISSION, first.getStage());
+                assertEquals(LogProducerError.Disposition.REJECTED, first.getDisposition());
+                assertEquals("log_dropped_persistent_overflow", first.getReason());
+                assertEquals(0L, first.getSuppressedReports());
+                // Remaining 4 identical overflow rejections must be throttled with NO synthetic ADD_RESULT_UNCONFIRMED.
+                assertNull(errors.poll(200, TimeUnit.MILLISECONDS));
+                assertEquals(4L, client.getSuppressedErrorCallbackCount());
+
+                respond.countDown();
+                completion.assertSuccess();
+                awaitCheckpoint(checkpoint, completion.result.get().getEndId(), 0);
+            } finally {
+                respond.countDown();
+                stop(client);
+                deleteTestDir(dir);
+            }
+            server.assertHealthy();
+        }
+    }
+
     public void testMemoryBudgetExhaustionStillReportsFailure() throws Exception {
         try (TestServer server = new TestServer((attempt, headers, body) -> 503)) {
             Completion completion = new Completion();
@@ -1158,13 +1462,15 @@ public final class ProducerRecoveryInstrumentedTest extends TestCase {
         // Accept no requests: TCP connects, but the HTTP read must time out in Java.
         try (ServerSocket stalled = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
             Completion completion = new Completion();
+            BlockingQueue<LogProducerError> errors = new LinkedBlockingQueue<>();
             LogProducerConfig config = new LogProducerConfig()
                     .setEndpoint("http://127.0.0.1:" + stalled.getLocalPort())
                     .setRegion("cn-beijing").setTopicId("recovery-test")
                     .setAccessKeyId("test-ak").setAccessKeySecret("test-sk")
                     .setCallbackFromSenderThread(true).setRetryMaxAttempts(1)
                     .setConnectTimeoutMs(1000).setRequestTimeoutMs(500)
-                    .setDestroyFlusherWaitMs(1000).setDestroySenderWaitMs(1000);
+                    .setDestroyFlusherWaitMs(1000).setDestroySenderWaitMs(1000)
+                    .setErrorCallback(errors::add);
             LogProducerClient client = new LogProducerClient(config, completion::accept);
             try {
                 client.addLog(log(), 1);
@@ -1173,6 +1479,22 @@ public final class ProducerRecoveryInstrumentedTest extends TestCase {
                 assertEquals("JavaHttpBridgeError", completion.result.get().getErrorCode());
                 assertTrue("cached JNI classifier must return true for transient IO",
                         completion.result.get().isRetryable());
+
+                LogProducerError transport = errors.poll(4, TimeUnit.SECONDS);
+                assertNotNull(transport);
+                assertEquals("http_read_headers_failed", transport.getReason());
+                assertEquals("SocketTimeoutException", transport.getErrorCode());
+                assertEquals(LogProducerError.Disposition.UNCONFIRMED, transport.getDisposition());
+                assertEquals(0, transport.getHttpCode());
+                LogProducerError attempt = errors.poll(4, TimeUnit.SECONDS);
+                assertNotNull(attempt);
+                assertEquals("SEND_ATTEMPT_FAILED", attempt.getReason());
+                assertTrue(attempt.getAttemptId() > 0);
+                assertEquals(attempt.getAttemptId(), transport.getAttemptId());
+                LogProducerError terminal = errors.poll(4, TimeUnit.SECONDS);
+                assertNotNull(terminal);
+                assertEquals("SEND_RETRY_LIMIT_REACHED", terminal.getReason());
+                assertEquals(LogProducerError.Disposition.DISCARDED, terminal.getDisposition());
             } finally {
                 stop(client);
             }

@@ -4,9 +4,10 @@ import android.app.Application;
 import android.os.Handler;
 import android.os.Looper;
 
-import com.volcengine.tls.android.producer.internal.NativeProducerBridge;
 import com.volcengine.tls.android.producer.internal.ConfigSnapshot;
+import com.volcengine.tls.android.producer.internal.DeliveryErrorDispatcher;
 import com.volcengine.tls.android.producer.internal.JniNativeProducerBridge;
+import com.volcengine.tls.android.producer.internal.NativeProducerBridge;
 import com.volcengine.tls.android.producer.internal.ProcessUtil;
 
 import java.lang.ref.WeakReference;
@@ -31,6 +32,7 @@ public final class LogProducerClient {
     private final ConfigSnapshot config;
     private final LogProducerCallback callback;
     private final NativeProducerBridge bridge;
+    private final DeliveryErrorDispatcher errors;
     private final ScheduledExecutorService controlExecutor;
     private volatile long producerHandle = 0;
     private volatile boolean destroyed;
@@ -61,9 +63,8 @@ public final class LogProducerClient {
             config.freeze();
         }
         PRODUCER_CONTROL_EXECUTOR.execute(() -> {
-            LogProducerClient client;
+            String resolvedWalDirectory = null;
             try {
-                String resolvedWalDirectory = null;
                 if (config != null && config.isPersistent() && config.getProducerId() != null) {
                     if (application == null) {
                         throw new IllegalArgumentException("producerId requires an Application");
@@ -75,6 +76,19 @@ public final class LogProducerClient {
                     resolvedWalDirectory = ProducerWalDirectory.resolve(
                             application.getFilesDir(), config.getProducerId(), config.getLegacyWalDirectory());
                 }
+            } catch (RuntimeException error) {
+                if (config != null && config.getErrorCallback() != null) {
+                    DeliveryErrorDispatcher reports = new DeliveryErrorDispatcher(
+                            config.getErrorCallback(),
+                            config.getErrorCallbackThrottleIntervalMs());
+                    reportInitializationFailure(reports, error,
+                            error instanceof IllegalArgumentException ? "INVALID_CONFIG" : "OPEN_SETUP_FAILED", 0);
+                }
+                mainHandler.post(() -> completion.onCompletion(null, error));
+                return;
+            }
+            LogProducerClient client;
+            try {
                 String processName = resolvedWalDirectory == null ? ProcessUtil.getCurrentProcessName() : null;
                 client = new LogProducerClient(config, sendCallback, processName,
                         null, PRODUCER_CONTROL_EXECUTOR, resolvedWalDirectory);
@@ -109,22 +123,34 @@ public final class LogProducerClient {
 
     private LogProducerClient(LogProducerConfig config, LogProducerCallback callback, String processName,
             NativeProducerBridge bridge, ScheduledExecutorService controlExecutor, String resolvedWalDirectory) {
+        LogProducerErrorCallback errorCallback = config == null ? null : config.getErrorCallback();
+        long errorThrottleIntervalMs = config == null
+                ? LogProducerConfig.DEFAULT_ERROR_CALLBACK_THROTTLE_INTERVAL_MS
+                : config.getErrorCallbackThrottleIntervalMs();
+        this.errors = errorCallback == null
+                ? null
+                : new DeliveryErrorDispatcher(errorCallback, errorThrottleIntervalMs);
         if (config != null && resolvedWalDirectory == null) {
-            validatePersistentSetup(config, processName);
+            try {
+                validatePersistentSetup(config, processName);
+            } catch (RuntimeException failure) {
+                reportInitializationFailure(errors, failure, "INVALID_CONFIG", 0);
+                throw failure;
+            }
         }
         this.config = config == null ? null : new ConfigSnapshot(config, processName, resolvedWalDirectory);
         if (config != null) {
             config.freeze();
         }
         this.callback = callback;
-        this.bridge = bridge == null ? new JniNativeProducerBridge() : bridge;
+        this.bridge = bridge == null ? new JniNativeProducerBridge(errors) : bridge;
         this.controlExecutor = controlExecutor;
     }
 
     void openOnWorker(Application application, Executor callbackExecutor, OpenCallback completion) {
         try {
             synchronized (lifecycleLock) {
-                ensureProducerLocked(false);
+                ensureProducerLocked(false, 0);
             }
         } catch (RuntimeException error) {
             callbackExecutor.execute(() -> completion.onCompletion(null, error));
@@ -170,13 +196,53 @@ public final class LogProducerClient {
      * in the background. The caller may retain and resubmit the rejected log.
      */
     public void addLog(Log log, int flush) {
+        String stage = "native_init";
+        boolean admitting = false;
         synchronized (lifecycleLock) {
-            long handle = ensureProducerLocked(true);
-            if (bridge == null) {
-                throw new UnsupportedOperationException("native bridge is not configured");
+            try {
+                if (destroyed) {
+                    stage = "closed";
+                }
+                long handle = ensureProducerLocked(true, 1);
+                stage = "java_bridge";
+                if (bridge == null) {
+                    throw new UnsupportedOperationException("native bridge is not configured");
+                }
+                if (errors != null) {
+                    errors.beginAdd();
+                    admitting = true;
+                }
+                bridge.addLog(handle, log, flush);
+            } catch (RuntimeException failure) {
+                if (errors != null) {
+                    if ("closed".equals(stage)) {
+                        errors.reportLocal(LogProducerError.Stage.ADMISSION, LogProducerError.Disposition.REJECTED,
+                                "PRODUCER_CLOSED", "", -1, false, 1);
+                    } else if (admitting && !errors.hasReportedAddFailure()) {
+                        int code = JniNativeProducerBridge.nativeFailureCode(failure);
+                        boolean invalid = failure instanceof IllegalArgumentException
+                                || JniNativeProducerBridge.isInvalidLog(failure);
+                        errors.reportLocal(LogProducerError.Stage.ADMISSION,
+                                invalid ? LogProducerError.Disposition.REJECTED : LogProducerError.Disposition.UNCONFIRMED,
+                                invalid ? "INVALID_LOG_INPUT" : "ADD_RESULT_UNCONFIRMED",
+                                failure.getClass().getSimpleName(), code, false, 1);
+                    }
+                }
+                throw failure;
+            } finally {
+                if (admitting) {
+                    errors.endAdd();
+                }
             }
-            bridge.addLog(handle, log, flush);
         }
+    }
+
+    /**
+     * Returns the cumulative number of error callbacks suppressed by per-reason throttling
+     * on this client, or {@code 0} when no error callback is registered.
+     */
+    public long getSuppressedErrorCallbackCount() {
+        return errors == null ? 0L : errors.getSuppressedCount();
     }
 
     /**
@@ -188,7 +254,7 @@ public final class LogProducerClient {
      */
     public void updateEndpoint(String endpoint, String region, String topicId) {
         synchronized (lifecycleLock) {
-            long handle = ensureProducerLocked(true);
+            long handle = ensureProducerLocked(true, 0);
             if (bridge == null) {
                 throw new UnsupportedOperationException("native bridge is not configured");
             }
@@ -204,7 +270,7 @@ public final class LogProducerClient {
      */
     public void resetSecurityToken(String accessKeyId, String accessKeySecret, String securityToken) {
         synchronized (lifecycleLock) {
-            long handle = ensureProducerLocked(true);
+            long handle = ensureProducerLocked(true, 0);
             if (bridge == null) {
                 throw new UnsupportedOperationException("native bridge is not configured");
             }
@@ -244,6 +310,13 @@ public final class LogProducerClient {
             Thread destroyWorker = new Thread(() -> {
                 try {
                     bridge.destroy(handle, destroyWaitMs, destroyFlusherWaitMs, destroySenderWaitMs, destroyWaitSplitEnabled);
+                } catch (RuntimeException failure) {
+                    if (errors != null) {
+                        errors.reportLocal(LogProducerError.Stage.CLOSE, LogProducerError.Disposition.UNCONFIRMED,
+                                "NATIVE_DESTROY_FAILED", failure.getClass().getSimpleName(),
+                                JniNativeProducerBridge.nativeFailureCode(failure), false, 0);
+                    }
+                    throw failure;
                 } finally {
                     completion.countDown();
                 }
@@ -272,11 +345,12 @@ public final class LogProducerClient {
         }
     }
 
-    private long ensureProducerLocked(boolean retryInBackground) {
+    private long ensureProducerLocked(boolean retryInBackground, long affectedCount) {
         if (destroyed) {
             throw new IllegalStateException("producer destroyed");
         }
         if (createFailure != null) {
+            reportInitializationFailure(errors, createFailure, "NATIVE_CREATE_FAILED", affectedCount);
             throw createFailure;
         }
         if (producerHandle != 0) {
@@ -288,9 +362,15 @@ public final class LogProducerClient {
         if (config == null) {
             throw rememberCreateFailure(new IllegalArgumentException("config == null"), retryInBackground);
         }
-        config.validateForCreate();
+        try {
+            config.validateForCreate();
+        } catch (RuntimeException failure) {
+            reportInitializationFailure(errors, failure, "INVALID_CONFIG", affectedCount);
+            throw failure;
+        }
         RuntimeException failure = tryCreateProducerLocked(retryInBackground);
         if (failure != null) {
+            reportInitializationFailure(errors, failure, "NATIVE_CREATE_FAILED", affectedCount);
             throw failure;
         }
         return producerHandle;
@@ -305,7 +385,13 @@ public final class LogProducerClient {
         if (producerHandle == 0) {
             return rememberCreateFailure(new IllegalStateException("native producer create failed"), retryInBackground);
         }
+        boolean recovered = createFailure != null;
         createFailure = null;
+        if (errors != null && recovered) {
+            errors.reportLocal(LogProducerError.Stage.INITIALIZATION,
+                    LogProducerError.Disposition.INITIALIZATION_RECOVERED, "NATIVE_CREATE_RECOVERED", "-",
+                    -1, false, 0);
+        }
         return null;
     }
 
@@ -330,9 +416,28 @@ public final class LogProducerClient {
             createRetry = null;
             if (!destroyed) {
                 // The attempt records its outcome and schedules any subsequent retry.
-                tryCreateProducerLocked(true);
+                RuntimeException failure = tryCreateProducerLocked(true);
+                if (failure != null) {
+                    reportInitializationFailure(errors, failure, "NATIVE_CREATE_FAILED", 0);
+                }
             }
         }
+    }
+
+    private static void reportInitializationFailure(DeliveryErrorDispatcher errors, RuntimeException failure,
+            String reason, long affectedCount) {
+        if (errors == null) {
+            return;
+        }
+        boolean retryable = false;
+        if (failure instanceof LogProducerInitializationException) {
+            LogProducerInitializationException initialization = (LogProducerInitializationException) failure;
+            reason = initialization.getReason().name();
+            retryable = initialization.isRetryable();
+        }
+        errors.reportLocal(LogProducerError.Stage.INITIALIZATION, LogProducerError.Disposition.REJECTED,
+                reason, failure.getClass().getSimpleName(), JniNativeProducerBridge.nativeFailureCode(failure),
+                retryable, affectedCount);
     }
 
     private static void validatePersistentSetup(LogProducerConfig config, String processName) {

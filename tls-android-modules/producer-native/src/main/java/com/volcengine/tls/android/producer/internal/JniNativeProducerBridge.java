@@ -443,6 +443,7 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
     private final NativeLibraryVerifier nativeLibraryVerifier;
     private final CreateInvoker createInvoker;
     private final CallbackDispatcherFactory callbackDispatcherFactory;
+    private final DeliveryErrorDispatcher errors;
 
     static {
         boolean loaded = false;
@@ -458,19 +459,33 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
     }
 
     public JniNativeProducerBridge() {
+        this((DeliveryErrorDispatcher) null);
+    }
+
+    public JniNativeProducerBridge(DeliveryErrorDispatcher errors) {
         this(
                 JniNativeProducerBridge::requireNativeLibrary,
-                JniNativeProducerBridge::invokeNativeCreate,
-                JniNativeProducerBridge::createCallbackDispatcher);
+                null,
+                JniNativeProducerBridge::createCallbackDispatcher,
+                errors);
     }
 
     JniNativeProducerBridge(
             NativeLibraryVerifier nativeLibraryVerifier,
             CreateInvoker createInvoker,
             CallbackDispatcherFactory callbackDispatcherFactory) {
+        this(nativeLibraryVerifier, createInvoker, callbackDispatcherFactory, null);
+    }
+
+    private JniNativeProducerBridge(
+            NativeLibraryVerifier nativeLibraryVerifier,
+            CreateInvoker createInvoker,
+            CallbackDispatcherFactory callbackDispatcherFactory,
+            DeliveryErrorDispatcher errors) {
         this.nativeLibraryVerifier = nativeLibraryVerifier;
         this.createInvoker = createInvoker;
         this.callbackDispatcherFactory = callbackDispatcherFactory;
+        this.errors = errors;
     }
 
     @Override
@@ -483,7 +498,7 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
         requireNativeLibrary();
         int result = nativeUpdateEndpoint(producerHandle, endpoint, region, topicId);
         if (result != 0) {
-            throw new IllegalStateException("native updateEndpoint failed: " + result);
+            throw new NativeFailure("updateEndpoint", result);
         }
     }
 
@@ -492,7 +507,7 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
         requireNativeLibrary();
         int result = nativeResetSecurityToken(producerHandle, accessKeyId, accessKeySecret, securityToken);
         if (result != 0) {
-            throw new IllegalStateException("native resetSecurityToken failed: " + result);
+            throw new NativeFailure("resetSecurityToken", result);
         }
     }
 
@@ -642,7 +657,7 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
                 tagValues,
                 tagCount,
                 callbackDispatcherFactory.create(callback, config.isCallbackFromSenderThread()));
-        long handle = createInvoker.create(args);
+        long handle = createInvoker == null ? invokeNativeCreate(args) : createInvoker.create(args);
         if (handle == 0) {
             throw new IllegalStateException("native producer create failed");
         }
@@ -657,7 +672,7 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
         return new CallbackDispatcher(callback, callbackFromSenderThread);
     }
 
-    private static long invokeNativeCreate(CreateArgs args) {
+    private long invokeNativeCreate(CreateArgs args) {
         ConfigSnapshot config = args.getConfig();
         int[] failureStatus = new int[1];
         long handle = nativeCreateWithStatus(
@@ -707,7 +722,9 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
                 args.getLogTagValues(),
                 args.getLogTagCount(),
                 args.getCallbackDispatcher(),
+                errors,
                 config.isRetryTransientHttpResponses(),
+                config.isRewriteLogTimeToSendTime(),
                 failureStatus);
         if (handle == 0) {
             throw new LogProducerInitializationException(toCreateFailureReason(failureStatus[0]));
@@ -823,7 +840,24 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
             }
         }
         if (result != 0) {
-            throw new IllegalStateException("native addLog failed: " + result);
+            throw new NativeFailure("addLog", result);
+        }
+    }
+
+    public static int nativeFailureCode(RuntimeException failure) {
+        return failure instanceof NativeFailure ? ((NativeFailure) failure).code : -1;
+    }
+
+    public static boolean isInvalidLog(RuntimeException failure) {
+        return nativeFailureCode(failure) == ResultMapper.RESULT_INVALID;
+    }
+
+    private static final class NativeFailure extends IllegalStateException {
+        final int code;
+
+        NativeFailure(String operation, int code) {
+            super("native " + operation + " failed: " + code);
+            this.code = code;
         }
     }
 
@@ -889,7 +923,9 @@ public final class JniNativeProducerBridge implements NativeProducerBridge {
             String[] logTagValues,
             int logTagCount,
             Object callbackDispatcher,
+            DeliveryErrorDispatcher errors,
             boolean retryTransientHttpResponses,
+            boolean rewriteLogTimeToSendTime,
             int[] failureStatus);
 
     private static native int nativeAddLog(

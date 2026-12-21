@@ -1,8 +1,17 @@
-## Unreleased
+## 2.1.9
+- 集成 C Core `v0.3.7`（固定提交 `65ae8d7911d9a8618f69b0ae464eea9db149b484`）：
+  - **PutLogs Protobuf 端到端完整性加固**：在 Android 平台将热路径日志/Protobuf/压缩/WAL payload 缓冲区隔离到独立 `mmap` 私有页池，降低宿主进程共享分配器（如 Android Scudo）UAF 误写波及 SDK 请求体的风险；全链路增加增量 CRC32（ARM64 运行时硬件指令加速 + Slice-by-8 回退）、压缩后原始未压缩正文 CRC32 复核、严格 Protobuf 整包校验，以及发送/重试前的 `wire_md5` 复核；持久化模式运行中检测到批次内存损坏时自动从 WAL 原帧逐条重读重建。
+  - **发送时间改写开关（默认关闭）**：新增 `LogProducerConfig.setRewriteLogTimeToSendTime(boolean)`（默认 `false` 不改写）。开启后，每次 `PutLogs` 发送前（含重试与 WAL 恢复补传）仅对外发临时副本改写 KV 日志的 `Log.Time` 及批次头时间窗口为当前发送时间，不修改 WAL 原帧和业务 KV 字段。
+- **结构化错误回调与单客户端降频**：新增 `LogProducerError`、`LogProducerErrorCallback`、`LogProducerConfig.setErrorCallback`、`LogProducerConfig.setErrorCallbackThrottleIntervalMs`（默认 `3600000 ms` / 1 小时，`0` 关闭限流，单 client 按 7 元组原因键最多保留 256 键 LRU，仅初始化恢复事件豁免时间窗口）及 `LogProducerClient.getSuppressedErrorCallbackCount()`。
+- JNI 与 Java 映射透传 `InvalidProtobuf`、`PayloadIntegrityFailed`、`WalRereadFailed`、`WalRecordMismatch` 为终态 `DROP_ERROR`，并消除 sender 完整性错误重复上报。
+
+## 2.1.8
+- 集成 C Core `v0.3.6`（固定提交 `736d953c306c4f6e447600dda6132f62b8290903`）。
 - 新增异步 `LogProducerClient.open`。成功回调可用于确认 native Producer 就绪，已存在的 WAL 在打开后开始恢复。
 - 显式打开时可传入 `Application`，让 SDK 在 UI 进入后台时请求 flush，并在回到前台时唤醒保留的重试。
 - 新增 `producerId`。同一 ID 在 App 的不同进程使用同一个 WAL 目录，首次切换可绑定原本已打开的 WAL 目录。
-- 新增 `setRetryTransientHttpResponses`，可按 Producer 开启暂态 HTTP 响应重试。默认关闭，与 RC.6 一致。
+- 新增 `setRetryTransientHttpResponses`，可按 Producer 开启暂态 HTTP 响应重试（默认关闭）。
+- 修复 Android 解析域名失败时系统封装 DNS 异常被判为不可重试的问题，以及 PutLogs 响应体读取失败与重定向处理。
 
 ## 2.1.5
 - 集成 C Core `v0.3.5`。
