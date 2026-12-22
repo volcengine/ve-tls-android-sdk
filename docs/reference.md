@@ -1,6 +1,6 @@
 # 参考
 
-本文对应 SDK 版本为 `2.1.8`，覆盖配置、API 与错误、兼容性以及隐私与凭证边界。
+本文对应 SDK 版本为 `2.1.9`，覆盖配置、API 与错误、兼容性以及隐私与凭证边界。
 
 ## 配置参考
 
@@ -20,6 +20,7 @@
 | `setSource` | `null` | LogGroup 的 `__source__` |
 | `addTag(key, value)` | 空 | key/value 不能为 null；重复 key 按添加顺序保留 |
 | `setEnableTimeNs` | `false` | 当前 Java `Log` 主要提供毫秒时间 |
+| `setRewriteLogTimeToSendTime` | `false` | 设为 `true` 时，每次 `PutLogs` 发送前（含重试与 WAL 恢复补传）将外发 protobuf `Log.Time` 及批次头时间窗口改写为当前发送时间，不修改业务 KV 字段 |
 
 ### 聚合、内存与重试
 
@@ -70,6 +71,8 @@
 | `setDestroyFlusherWaitMs` | `0` | split destroy 的 flusher 预算 |
 | `setDestroySenderWaitMs` | `0` | split destroy 的 sender 预算 |
 | `setCallbackFromSenderThread` | `false` | 默认通过主线程分发 |
+| `setErrorCallback` | `null` | 进程内脱敏结构化错误监听器（`LogProducerErrorCallback`），在 SDK 专用后台守护线程异步回调 |
+| `setErrorCallbackThrottleIntervalMs` | `3600000` | `LogProducerErrorCallback` 按单 client、同类错误 7 元组限流窗口（单位 ms，默认 1 小时，`0` 关闭限流，负数抛 `IllegalArgumentException`） |
 
 `setDestroyWaitMs` 会清除 split destroy 配置；split 模式下应同时考虑 flusher 和 sender 的预算。配置在 client 构造时冻结。
 
@@ -94,6 +97,8 @@
 | `LogProducerClient` | `updateEndpoint(endpoint, region, topicId)` | 更新后续发送目标，存在 backlog 改投风险 |
 | `LogProducerClient` | `destroyLogProducer()` | 一次性触发异步销毁 |
 | `LogProducerClient` | `awaitDestroy(timeoutMs)` | 等待已经启动的销毁工作 |
+| `LogProducerClient` | `getSuppressedErrorCallbackCount()` | 返回当前 client 生命周期内被时间窗口限流折叠的 `LogProducerErrorCallback` 累计次数；未注册回调时始终为 `0` |
+| `LogProducerErrorCallback` | `onError(LogProducerError)` | 接收进程内脱敏结构化失败事件（覆盖初始化、接收、发送、重试、WAL 等阶段） |
 | `Log` | `putContent` / `putContents` | 添加一个或多个 key/value |
 | `Log` | `setLogTime(milliseconds)` | 设置日志时间 |
 
@@ -103,7 +108,7 @@
 | --- | --- | --- |
 | `OK` | success | 对应批次收到服务端成功响应 |
 | `INVALID` | validation | 参数或请求无效 |
-| `DROP_ERROR` | unknown | 本地处理或丢弃路径错误 |
+| `DROP_ERROR` | unknown | 本地处理、完整性校验失败或丢弃路径错误（含 C Core `InvalidProtobuf`、`PayloadIntegrityFailed`、`WalRereadFailed`、`WalRecordMismatch`） |
 | `PERSISTENT_ERROR` | persistence | WAL 或持久化操作失败 |
 | `CLOSED` | lifecycle | client 已销毁或正在关闭 |
 | `TIMEOUT` | timeout | 本地或关闭等待超时 |

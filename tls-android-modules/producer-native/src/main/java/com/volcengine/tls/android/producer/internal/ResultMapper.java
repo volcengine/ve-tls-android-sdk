@@ -4,7 +4,7 @@ import com.volcengine.tls.android.producer.LogProducerResult;
 
 final class ResultMapper {
     private static final int RESULT_OK = 0;
-    private static final int RESULT_INVALID = 1;
+    static final int RESULT_INVALID = 1;
     private static final int RESULT_DROP_ERROR = 2;
     private static final int RESULT_PERSISTENT_ERROR = 3;
     private static final int RESULT_CLOSED = 4;
@@ -29,7 +29,7 @@ final class ResultMapper {
             long startId,
             long endId) {
         return new LogProducerResult(
-                mapCode(nativeResult, httpCode, transportKind, transportCode),
+                mapCode(nativeResult, httpCode, transportKind, transportCode, errorCode),
                 requestId,
                 errorCode,
                 errorMessage,
@@ -47,7 +47,8 @@ final class ResultMapper {
             int nativeResult,
             int httpCode,
             int transportKind,
-            int transportCode) {
+            int transportCode,
+            String errorCode) {
         switch (nativeResult) {
             case RESULT_OK:
                 return LogProducerResult.Code.OK;
@@ -60,6 +61,11 @@ final class ResultMapper {
             case RESULT_TIMEOUT:
                 return LogProducerResult.Code.TIMEOUT;
             case RESULT_DROP_ERROR:
+                if (httpCode <= 0 && transportCode == 0 &&
+                        ("InvalidProtobuf".equals(errorCode) || "PayloadIntegrityFailed".equals(errorCode)
+                                || "WalRereadFailed".equals(errorCode) || "WalRecordMismatch".equals(errorCode))) {
+                    return LogProducerResult.Code.DROP_ERROR;
+                }
                 return mapDropError(httpCode, transportKind, transportCode);
             default:
                 return LogProducerResult.Code.UNKNOWN_ERROR;

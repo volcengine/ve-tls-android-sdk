@@ -12,7 +12,9 @@ import junit.framework.TestCase;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 public final class ProducerLifecycleInstrumentedTest extends TestCase {
@@ -45,6 +47,23 @@ public final class ProducerLifecycleInstrumentedTest extends TestCase {
         assertSame(Looper.getMainLooper().getThread(), callbackThread[0]);
         opened[0].destroyLogProducer();
         assertTrue(opened[0].awaitDestroy(1000));
+    }
+
+    public void testExplicitOpenConfigurationFailureReportsErrorCallback() throws Exception {
+        BlockingQueue<LogProducerError> reports = new LinkedBlockingQueue<>();
+        BlockingQueue<RuntimeException> completion = new LinkedBlockingQueue<>();
+        LogProducerConfig config = new LogProducerConfig().setPersistent(true)
+                .setProducerId("open-requires-application")
+                .setErrorCallback(reports::add);
+
+        LogProducerClient.open(null, config, null, (client, error) -> completion.add(error));
+
+        assertTrue(completion.poll(5, TimeUnit.SECONDS) instanceof IllegalArgumentException);
+        LogProducerError report = reports.poll(5, TimeUnit.SECONDS);
+        assertNotNull(report);
+        assertEquals(LogProducerError.Stage.INITIALIZATION, report.getStage());
+        assertEquals("INVALID_CONFIG", report.getReason());
+        assertEquals(0L, report.getAffectedCount());
     }
 
     public void testDestroyWaitIsBoundedOnDevice() throws Exception {

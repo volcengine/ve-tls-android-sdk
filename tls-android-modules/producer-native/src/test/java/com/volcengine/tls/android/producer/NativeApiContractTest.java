@@ -1,6 +1,7 @@
 package com.volcengine.tls.android.producer;
 
 import com.volcengine.tls.android.producer.internal.ConfigSnapshot;
+import com.volcengine.tls.android.producer.internal.DeliveryErrorDispatcher;
 import com.volcengine.tls.android.producer.internal.NativeHttpResponse;
 import com.volcengine.tls.android.producer.internal.NativeProducerBridge;
 
@@ -74,6 +75,8 @@ public class NativeApiContractTest {
                 String[].class,
                 int.class,
                 Object.class,
+                DeliveryErrorDispatcher.class,
+                boolean.class,
                 boolean.class,
                 int[].class);
         assertTrue(Modifier.isPrivate(nativeCreate.getModifiers()));
@@ -143,5 +146,45 @@ public class NativeApiContractTest {
                 .anyMatch(method -> "getErrorCode".equals(method.getName())));
         assertFalse(Arrays.stream(NativeHttpResponse.class.getDeclaredMethods())
                 .anyMatch(method -> "getErrorMessage".equals(method.getName())));
+    }
+
+    @Test
+    public void formalPublicApi_exposesGraduatedApisAndExcludesExperimentalDiagnostics() throws Exception {
+        assertTrue(Modifier.isPublic(LogProducerError.class.getModifiers()));
+        assertTrue(Modifier.isPublic(LogProducerErrorCallback.class.getModifiers()));
+        assertEquals(LogProducerConfig.class,
+                LogProducerConfig.class.getMethod("setRewriteLogTimeToSendTime", boolean.class).getReturnType());
+        assertEquals(boolean.class,
+                LogProducerConfig.class.getMethod("isRewriteLogTimeToSendTime").getReturnType());
+        assertEquals(LogProducerConfig.class,
+                LogProducerConfig.class.getMethod("setErrorCallback", LogProducerErrorCallback.class).getReturnType());
+        assertEquals(LogProducerConfig.class,
+                LogProducerConfig.class.getMethod("setErrorCallbackThrottleIntervalMs", long.class).getReturnType());
+        assertEquals(long.class,
+                LogProducerConfig.class.getMethod("getErrorCallbackThrottleIntervalMs").getReturnType());
+        assertEquals(long.class,
+                LogProducerClient.class.getMethod("getSuppressedErrorCallbackCount").getReturnType());
+
+        for (String excludedClass : new String[] {
+                "com.volcengine.tls.android.producer.LogProducerDiagnostics",
+                "com.volcengine.tls.android.producer.LogProducerDiagnosticsBuffer",
+                "com.volcengine.tls.android.producer.internal.DeliveryDiagnosticsRecorder"
+        }) {
+            boolean found = true;
+            try {
+                Class.forName(excludedClass);
+            } catch (ClassNotFoundException expected) {
+                found = false;
+            }
+            assertFalse("experimental diagnostics class must not ship in formal release: " + excludedClass, found);
+        }
+
+        assertFalse(Arrays.stream(LogProducerConfig.class.getMethods())
+                .anyMatch(method -> "setDiagnosticsMode".equals(method.getName())
+                        || "getDiagnosticsMode".equals(method.getName())));
+        assertFalse(Arrays.stream(LogProducerClient.class.getMethods())
+                .anyMatch(method -> "getDiagnosticsSnapshot".equals(method.getName())
+                        || "startTrace".equals(method.getName())
+                        || "stopTrace".equals(method.getName())));
     }
 }

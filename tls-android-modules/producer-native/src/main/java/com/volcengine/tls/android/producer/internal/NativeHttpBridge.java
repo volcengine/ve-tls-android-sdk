@@ -38,11 +38,22 @@ public final class NativeHttpBridge {
     private final boolean debugBuild;
     private final SocketFactorySupplier permissiveSocketFactorySupplier;
     private final WarningReporter warningReporter;
+    private final DeliveryErrorDispatcher errors;
     private volatile SSLSocketFactory permissiveSocketFactory;
     private final Tls12SocketFactory.Cache legacyTlsFactories = new Tls12SocketFactory.Cache();
 
     public NativeHttpBridge() {
         this(url -> (HttpURLConnection) url.openConnection());
+    }
+
+    // Called from JNI so Java transport errors belong to the same producer error dispatcher.
+    private NativeHttpBridge(DeliveryErrorDispatcher errors) {
+        this(
+                url -> (HttpURLConnection) url.openConnection(),
+                BuildConfig.DEBUG,
+                NativeHttpBridge::createPermissiveSocketFactory,
+                NativeHttpBridge::reportWarning,
+                errors);
     }
 
     public NativeHttpBridge(ConnectionFactory connectionFactory) {
@@ -58,25 +69,46 @@ public final class NativeHttpBridge {
             boolean debugBuild,
             SocketFactorySupplier permissiveSocketFactorySupplier,
             WarningReporter warningReporter) {
+        this(connectionFactory, debugBuild, permissiveSocketFactorySupplier, warningReporter, null);
+    }
+
+    private NativeHttpBridge(
+            ConnectionFactory connectionFactory,
+            boolean debugBuild,
+            SocketFactorySupplier permissiveSocketFactorySupplier,
+            WarningReporter warningReporter,
+            DeliveryErrorDispatcher errors) {
         this.connectionFactory = connectionFactory;
         this.debugBuild = debugBuild;
         this.permissiveSocketFactorySupplier = permissiveSocketFactorySupplier;
         this.warningReporter = warningReporter;
+        this.errors = errors;
     }
 
     public NativeHttpResponse execute(Request request) throws IOException {
+        return execute(request, 0L);
+    }
+
+    // Called from JNI with the adjacent Core ATTEMPT_STARTED identifier.
+    private NativeHttpResponse execute(Request request, long attemptId) throws IOException {
         if (request == null) {
             throw new IllegalArgumentException("request == null");
         }
 
-        HttpURLConnection connection = openConnection(request);
+        HttpURLConnection connection = null;
+        String failureEvent = "http_request_setup_failed";
+        int statusCode = -1;
         try {
+            connection = openConnection(request);
             configureConnection(connection, request);
+            failureEvent = "http_open_or_write_body_failed";
             writeBodyIfPresent(connection, request.getBody());
 
-            int statusCode = connection.getResponseCode();
+            failureEvent = "http_read_headers_failed";
+            statusCode = connection.getResponseCode();
             Map<String, List<String>> headers = connection.getHeaderFields();
             byte[] responseBody;
+            failureEvent = "http_read_body_failed";
             try {
                 responseBody = readResponseBody(connection, statusCode);
             } catch (IOException failure) {
@@ -85,8 +117,15 @@ public final class NativeHttpBridge {
                 responseBody = null;
             }
             return new NativeHttpResponse(statusCode, headers, responseBody);
+        } catch (IOException | RuntimeException failure) {
+            if (errors != null) {
+                errors.reportTransportFailure(failureEvent, attemptId, statusCode, failure);
+            }
+            throw failure;
         } finally {
-            connection.disconnect();
+            if (connection != null) {
+                connection.disconnect();
+            }
         }
     }
 

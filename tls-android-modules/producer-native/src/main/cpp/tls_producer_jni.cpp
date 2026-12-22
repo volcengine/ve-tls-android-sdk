@@ -106,6 +106,10 @@ struct ThreadEnvAttachment {
 };
 
 struct JniHttpBridgeState {
+    CallbackState * completion;
+    bool persistent;
+    jobject error_dispatcher;
+    jmethodID report_error;
     jobject bridge;
     jclass bridge_class;
     jclass request_class;
@@ -184,6 +188,275 @@ void release_thread_env(ThreadEnvAttachment * attachment) {
     }
     attachment->env = nullptr;
     attachment->attached = 0;
+}
+
+const char * safe_token(const char * value) {
+    if (!value || !*value) return "-";
+    for (size_t i = 0; value[i]; ++i) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        if (i == 128 || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9') || std::strchr("_.:/+=-", c))) {
+            return "-";
+        }
+    }
+    return value;
+}
+
+struct DeliveryErrorFields {
+    const char * error_code = nullptr;
+    const char * request_id = nullptr;
+    int native_code = -1;
+    int http_code = 0;
+    int transport_code = 0;
+    bool retryable = false;
+    uint64_t attempt_id = 0;
+    int attempt_count = 0;
+    int64_t retry_delay_ms = -1;
+    int64_t start_id = 0;
+    int64_t end_id = 0;
+    int64_t affected_count = 0;
+    bool add_failure = false;
+};
+
+void dispatch_delivery_error(JniHttpBridgeState * state, const char * stage,
+    const char * disposition, const char * reason, const DeliveryErrorFields & fields) {
+    if (!state || !state->error_dispatcher || !state->report_error) return;
+    ThreadEnvAttachment attachment = current_thread_env();
+    JNIEnv * env = attachment.env;
+    if (env && !env->ExceptionCheck()) {
+        ScopedLocalFrame frame(env, 8);
+        if (frame.active()) {
+            jstring arguments[5] = {};
+            const char * values[] = {
+                stage, disposition, reason,
+                safe_token(fields.error_code), safe_token(fields.request_id)
+            };
+            for (size_t i = 0; i < 5; ++i) {
+                arguments[i] = env->NewStringUTF(values[i]);
+                if (arguments[i] == nullptr) break;
+            }
+            if (!env->ExceptionCheck()) {
+                env->CallVoidMethod(state->error_dispatcher, state->report_error,
+                    arguments[0], arguments[1], arguments[2], arguments[3], arguments[4],
+                    static_cast<jint>(fields.native_code), static_cast<jint>(fields.http_code),
+                    static_cast<jint>(fields.transport_code), static_cast<jboolean>(fields.retryable),
+                    static_cast<jlong>(fields.attempt_id), static_cast<jint>(fields.attempt_count),
+                    static_cast<jlong>(fields.retry_delay_ms), static_cast<jlong>(fields.start_id),
+                    static_cast<jlong>(fields.end_id), static_cast<jlong>(fields.affected_count),
+                    static_cast<jboolean>(fields.add_failure));
+            }
+        }
+        // Error callback dispatch must never replace an SDK operation's result.
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    release_thread_env(&attachment);
+}
+
+enum class ErrorMetricDetail { NONE, REJECTED_COUNT, DROPPED_COUNT, WAL_APPEND_ID, ACK_RANGE, RANGE, RECOVERY_CODE, CRC };
+
+struct ErrorMetric {
+    const char * name;
+    const char * stage;
+    const char * disposition;
+    ErrorMetricDetail detail;
+    int native_code = -1;
+    const char * reason = nullptr;
+};
+
+constexpr ErrorMetric kErrorMetrics[] = {
+    {"log_dropped_buffer_full", "ADMISSION", "REJECTED", ErrorMetricDetail::REJECTED_COUNT, VE_TLS_DROP_ERROR},
+    {"log_dropped_buffer_full_timeout", "ADMISSION", "REJECTED", ErrorMetricDetail::REJECTED_COUNT, VE_TLS_TIMEOUT},
+    // The Core also uses this metric when a memory-only ingress batch cannot reserve space.
+    {"log_dropped_enqueue_alloc_failed", "ADMISSION", "REJECTED", ErrorMetricDetail::REJECTED_COUNT,
+        VE_TLS_DROP_ERROR, "INGRESS_BUFFER_OR_ALLOCATION_FAILED"},
+    {"log_dropped_persistent_overflow", "ADMISSION", "REJECTED", ErrorMetricDetail::REJECTED_COUNT, VE_TLS_DROP_ERROR},
+    {"log_dropped_persistent_overflow_timeout", "ADMISSION", "REJECTED", ErrorMetricDetail::REJECTED_COUNT, VE_TLS_TIMEOUT},
+    {"agg_group_alloc_failed", "BATCH", "UNCONFIRMED", ErrorMetricDetail::NONE},
+    {"agg_groups_alloc_failed", "BATCH", "UNCONFIRMED", ErrorMetricDetail::NONE},
+    {"persistent_append_failed", "WAL_WRITE", "UNCONFIRMED", ErrorMetricDetail::WAL_APPEND_ID, VE_TLS_PERSISTENT_ERROR},
+    {"persistent_append_integrity_failed", "ADMISSION", "REJECTED", ErrorMetricDetail::REJECTED_COUNT,
+        VE_TLS_PERSISTENT_ERROR, "PAYLOAD_INTEGRITY_FAILED"},
+    {"persistent_sync_failed", "WAL_WRITE", "UNCONFIRMED", ErrorMetricDetail::WAL_APPEND_ID, VE_TLS_PERSISTENT_ERROR},
+    {"persistent_flush_failed", "WAL_WRITE", "UNCONFIRMED", ErrorMetricDetail::WAL_APPEND_ID, VE_TLS_PERSISTENT_ERROR},
+    {"persistent_unsupported_version", "WAL_WRITE", "UNCONFIRMED", ErrorMetricDetail::WAL_APPEND_ID, VE_TLS_PERSISTENT_ERROR},
+    {"persistent_overflow_drop_oldest_unacked", "WAL_WRITE", "DISCARDED", ErrorMetricDetail::DROPPED_COUNT},
+    {"persistent_checkpoint_extension_invalid", "WAL_RECOVERY", "UNCONFIRMED", ErrorMetricDetail::NONE},
+    {"persistent_recovery_resume_failed", "WAL_RECOVERY", "UNCONFIRMED", ErrorMetricDetail::RECOVERY_CODE},
+    {"persistent_wal_crc_failure", "WAL_RECOVERY", "UNCONFIRMED", ErrorMetricDetail::CRC},
+    {"persistent_checkpoint_save_failed", "WAL_ACK", "UNCONFIRMED", ErrorMetricDetail::ACK_RANGE},
+    {"persistent_ack_failed", "WAL_ACK", "UNCONFIRMED", ErrorMetricDetail::ACK_RANGE},
+    {"persistent_retry_reschedule_failed", "SEND", "RETAINED_IN_WAL", ErrorMetricDetail::RANGE},
+    {"close_flusher_timeout", "CLOSE", "UNCONFIRMED", ErrorMetricDetail::NONE},
+    {"close_sender_timeout", "CLOSE", "UNCONFIRMED", ErrorMetricDetail::NONE},
+    {"close_timeout", "CLOSE", "UNCONFIRMED", ErrorMetricDetail::NONE},
+};
+
+void bridge_on_error_metric(const char * name, int64_t value, int64_t detail, void * user) {
+    auto * state = static_cast<JniHttpBridgeState *>(user);
+    for (const auto & metric : kErrorMetrics) {
+        if (std::strcmp(name, metric.name) != 0) continue;
+        DeliveryErrorFields fields;
+        fields.native_code = metric.native_code;
+        const char * stage = metric.stage;
+        const char * disposition = metric.disposition;
+        switch (metric.detail) {
+            case ErrorMetricDetail::REJECTED_COUNT:
+                fields.add_failure = true;
+                fields.affected_count = value;
+                break;
+            case ErrorMetricDetail::DROPPED_COUNT:
+                fields.affected_count = value;
+                break;
+            case ErrorMetricDetail::WAL_APPEND_ID:
+                fields.add_failure = true;
+                if (value > 0) {
+                    fields.start_id = fields.end_id = value;
+                    fields.affected_count = 1;
+                }
+                break;
+            case ErrorMetricDetail::ACK_RANGE:
+                if (value > 0 && detail >= value) {
+                    fields.start_id = value;
+                    fields.end_id = detail;
+                    disposition = "SERVER_ACCEPTED_ACK_UNCONFIRMED";
+                } else if (value > 0) {
+                    stage = "WAL_WRITE";
+                    fields.start_id = fields.end_id = value;
+                    fields.affected_count = 1;
+                    fields.native_code = VE_TLS_PERSISTENT_ERROR;
+                    fields.add_failure = true;
+                }
+                break;
+            case ErrorMetricDetail::RANGE:
+                fields.start_id = value;
+                fields.end_id = detail;
+                break;
+            case ErrorMetricDetail::RECOVERY_CODE:
+                fields.native_code = static_cast<int>(value);
+                break;
+            case ErrorMetricDetail::CRC:
+                fields.start_id = fields.end_id = value;
+                fields.affected_count = 1;
+                if (detail != 0) disposition = "DISCARDED";
+                break;
+            case ErrorMetricDetail::NONE:
+                break;
+        }
+        if (metric.reason) fields.error_code = metric.name;
+        dispatch_delivery_error(state, stage, disposition, metric.reason ? metric.reason : metric.name, fields);
+        return;
+    }
+}
+
+struct SenderAttemptContext {
+    const JniHttpBridgeState * state = nullptr;
+    uint64_t attempt_id = 0;
+};
+
+struct SenderAttemptDiagnosticMark {
+    const JniHttpBridgeState * state = nullptr;
+    int64_t start_id = 0;
+    int64_t end_id = 0;
+    bool active = false;
+};
+
+thread_local SenderAttemptContext g_current_error_attempt;
+thread_local SenderAttemptDiagnosticMark g_last_sender_attempt_diagnostic;
+
+void bridge_on_delivery_with_errors(const ve_tls_delivery_diagnostic * event, void * user) {
+    auto * state = static_cast<JniHttpBridgeState *>(user);
+    if (!event || !state) return;
+    if (event->event == VE_TLS_DELIVERY_DIAGNOSTIC_ATTEMPT_STARTED) {
+        g_current_error_attempt.state = state;
+        g_current_error_attempt.attempt_id = event->attempt_id;
+        return;
+    }
+    const bool success = event->reason == VE_TLS_DELIVERY_DIAGNOSTIC_REASON_SUCCESS;
+    const char * disposition = "UNCONFIRMED";
+    const char * reason;
+    switch (event->event) {
+        case VE_TLS_DELIVERY_DIAGNOSTIC_ATTEMPT_FINISHED:
+            if (g_current_error_attempt.state == state) {
+                g_current_error_attempt.state = nullptr;
+                g_current_error_attempt.attempt_id = 0;
+            }
+            if (success) {
+                if (g_last_sender_attempt_diagnostic.state == state) {
+                    g_last_sender_attempt_diagnostic.active = false;
+                }
+                return;
+            }
+            g_last_sender_attempt_diagnostic.state = state;
+            g_last_sender_attempt_diagnostic.start_id = event->start_id;
+            g_last_sender_attempt_diagnostic.end_id = event->end_id;
+            g_last_sender_attempt_diagnostic.active = true;
+            reason = event->attempt_id > 0 ? "SEND_ATTEMPT_FAILED" : "SEND_PREPARATION_FAILED";
+            break;
+        case VE_TLS_DELIVERY_DIAGNOSTIC_RETRY_SCHEDULED:
+            reason = "SEND_RETRY_SCHEDULED";
+            disposition = "RETRY_SCHEDULED";
+            break;
+        case VE_TLS_DELIVERY_DIAGNOSTIC_BATCH_RETAINED:
+            if (g_current_error_attempt.state == state) {
+                g_current_error_attempt.state = nullptr;
+                g_current_error_attempt.attempt_id = 0;
+            }
+            if (g_last_sender_attempt_diagnostic.state == state) {
+                g_last_sender_attempt_diagnostic.active = false;
+            }
+            reason = "SEND_BATCH_RETAINED";
+            disposition = event->disposition == VE_TLS_DELIVERY_DIAGNOSTIC_DISPOSITION_RETAINED_WAL
+                ? "RETAINED_IN_WAL" : "RETAINED_IN_MEMORY";
+            break;
+        case VE_TLS_DELIVERY_DIAGNOSTIC_BATCH_TERMINAL:
+            if (g_current_error_attempt.state == state) {
+                g_current_error_attempt.state = nullptr;
+                g_current_error_attempt.attempt_id = 0;
+            }
+            if (g_last_sender_attempt_diagnostic.state == state) {
+                g_last_sender_attempt_diagnostic.active = false;
+            }
+            if (success) {
+                if (event->attempt_count <= 1) return;
+                reason = "SEND_SUCCEEDED_AFTER_RETRY";
+                disposition = "SERVER_ACCEPTED_AFTER_RETRY";
+            } else {
+                reason = "SEND_BATCH_FAILED";
+                if (event->disposition == VE_TLS_DELIVERY_DIAGNOSTIC_DISPOSITION_RETAINED_WAL) {
+                    disposition = "RETAINED_IN_WAL";
+                } else {
+                    disposition = event->disposition == VE_TLS_DELIVERY_DIAGNOSTIC_DISPOSITION_DISCARD
+                        ? "DISCARDED" : "TERMINAL_FAILURE";
+                }
+            }
+            break;
+        default:
+            return;
+    }
+    // The reason for stopping matters even when the last attempt had the same HTTP failure.
+    if (event->event != VE_TLS_DELIVERY_DIAGNOSTIC_ATTEMPT_FINISHED) {
+        switch (event->reason) {
+            case VE_TLS_DELIVERY_DIAGNOSTIC_REASON_NON_RETRYABLE: reason = "SEND_NON_RETRYABLE"; break;
+            case VE_TLS_DELIVERY_DIAGNOSTIC_REASON_MAX_ATTEMPTS: reason = "SEND_RETRY_LIMIT_REACHED"; break;
+            case VE_TLS_DELIVERY_DIAGNOSTIC_REASON_RETRY_BUDGET: reason = "SEND_RETRY_BUDGET_EXHAUSTED"; break;
+            case VE_TLS_DELIVERY_DIAGNOSTIC_REASON_RETENTION_EXPIRED: reason = "SEND_RETENTION_EXPIRED"; break;
+            case VE_TLS_DELIVERY_DIAGNOSTIC_REASON_CLOSED: reason = "SEND_PRODUCER_CLOSED"; break;
+            default: break;
+        }
+    }
+    DeliveryErrorFields fields;
+    fields.error_code = event->error_code;
+    fields.request_id = event->request_id;
+    fields.http_code = event->http_code > 0 ? event->http_code : 0;
+    fields.transport_code = event->transport_code;
+    fields.retryable = event->retryable != 0;
+    fields.attempt_id = event->attempt_id;
+    fields.attempt_count = event->attempt_count;
+    fields.retry_delay_ms = event->event == VE_TLS_DELIVERY_DIAGNOSTIC_RETRY_SCHEDULED ? event->delay_ms : -1;
+    fields.start_id = event->start_id;
+    fields.end_id = event->end_id;
+    fields.affected_count = event->log_count;
+    dispatch_delivery_error(state, "SEND", disposition, reason, fields);
 }
 
 void free_response_fields(ve_tls_http_response * resp) {
@@ -381,6 +654,9 @@ void destroy_http_bridge_state(JniHttpBridgeState * state) {
     ThreadEnvAttachment thread_env = current_thread_env();
     JNIEnv * env = thread_env.env;
     if (env != nullptr) {
+        if (state->error_dispatcher != nullptr) {
+            env->DeleteGlobalRef(state->error_dispatcher);
+        }
         if (state->bridge != nullptr) {
             env->DeleteGlobalRef(state->bridge);
         }
@@ -448,7 +724,7 @@ JniHttpBridgeState * forget_http_bridge_state(ve_tls_producer * producer) {
     return nullptr;
 }
 
-JniHttpBridgeState * create_http_bridge_state(JNIEnv * env) {
+JniHttpBridgeState * create_http_bridge_state(JNIEnv * env, jobject error_dispatcher) {
     if (env == nullptr) {
         return nullptr;
     }
@@ -460,6 +736,23 @@ JniHttpBridgeState * create_http_bridge_state(JNIEnv * env) {
     auto * state = static_cast<JniHttpBridgeState *>(std::calloc(1, sizeof(JniHttpBridgeState)));
     if (state == nullptr) {
         return nullptr;
+    }
+    if (error_dispatcher != nullptr) {
+        state->error_dispatcher = env->NewGlobalRef(error_dispatcher);
+        if (state->error_dispatcher == nullptr) {
+            destroy_http_bridge_state(state);
+            return nullptr;
+        }
+        jclass dispatcher_class = env->GetObjectClass(error_dispatcher);
+        if (dispatcher_class != nullptr) {
+            state->report_error = env->GetMethodID(dispatcher_class, "reportNative",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIZJIJJJJZ)V");
+        }
+        if (state->report_error == nullptr) {
+            env->ExceptionClear();
+            destroy_http_bridge_state(state);
+            return nullptr;
+        }
     }
 
     jclass local_bridge_class = env->FindClass("com/volcengine/tls/android/producer/internal/NativeHttpBridge");
@@ -474,11 +767,12 @@ JniHttpBridgeState * create_http_bridge_state(JNIEnv * env) {
         return nullptr;
     }
 
-    jmethodID bridge_ctor = env->GetMethodID(state->bridge_class, "<init>", "()V");
+    jmethodID bridge_ctor = env->GetMethodID(state->bridge_class, "<init>",
+        "(Lcom/volcengine/tls/android/producer/internal/DeliveryErrorDispatcher;)V");
     state->execute = env->GetMethodID(
         state->bridge_class,
         "execute",
-        "(Lcom/volcengine/tls/android/producer/internal/NativeHttpBridge$Request;)Lcom/volcengine/tls/android/producer/internal/NativeHttpResponse;");
+        "(Lcom/volcengine/tls/android/producer/internal/NativeHttpBridge$Request;J)Lcom/volcengine/tls/android/producer/internal/NativeHttpResponse;");
     state->is_retryable = env->GetStaticMethodID(
         state->bridge_class, "isRetryable", "(Ljava/lang/Throwable;)Z");
     if (bridge_ctor == nullptr || state->execute == nullptr || state->is_retryable == nullptr) {
@@ -487,7 +781,7 @@ JniHttpBridgeState * create_http_bridge_state(JNIEnv * env) {
         return nullptr;
     }
 
-    jobject local_bridge = env->NewObject(state->bridge_class, bridge_ctor);
+    jobject local_bridge = env->NewObject(state->bridge_class, bridge_ctor, error_dispatcher);
     if (local_bridge == nullptr || env->ExceptionCheck()) {
         env->ExceptionClear();
         destroy_http_bridge_state(state);
@@ -717,6 +1011,94 @@ void bridge_on_send_done_v2(
     release_thread_env(&thread_env);
 }
 
+bool is_integrity_error(const char * code) {
+    return std::strcmp(code, "InvalidProtobuf") == 0 || std::strcmp(code, "PayloadIntegrityFailed") == 0
+        || std::strcmp(code, "WalRereadFailed") == 0 || std::strcmp(code, "WalRecordMismatch") == 0;
+}
+
+bool is_sender_integrity_message(const char * message) {
+    if (!message) return false;
+    return std::strcmp(message, "raw payload modified before send rewrite") == 0
+        || std::strcmp(message, "raw payload modified during send rewrite copy") == 0
+        || std::strcmp(message, "compress source modified during rewrite") == 0
+        || std::strcmp(message, "rewritten uncompressed payload modified before wire lock") == 0
+        || std::strcmp(message, "wire payload modified before transmit") == 0
+        || std::strcmp(message, "failed to rewrite protobuf batch timestamps") == 0
+        || std::strcmp(message, "rewritten protobuf batch invalid") == 0;
+}
+
+const char * local_batch_failure(
+    const ve_tls_error * error,
+    size_t wire_bytes,
+    bool from_sender_diagnostic
+) {
+    if (!error || error->http_code > 0 || !error->error_code) return nullptr;
+    const char * code = error->error_code;
+    if (is_integrity_error(code)) {
+        // Failures originating in the sender already emit SEND diagnostics, including
+        // send-time rewrite failures before transmission where wire_bytes == 0.
+        if (from_sender_diagnostic || is_sender_integrity_message(error->error_message)) {
+            return nullptr;
+        }
+        return wire_bytes == 0 ? code : nullptr;
+    }
+    if (std::strcmp(code, "MemoryAllocFailed") == 0 || std::strcmp(code, "KeyQueueLimitExceeded") == 0
+        || std::strcmp(code, "BufferFull") == 0 || std::strcmp(code, "BufferFullTimeout") == 0
+        || std::strcmp(code, "PayloadTooLarge") == 0 || std::strcmp(code, "SendQueueTimeout") == 0
+        || std::strcmp(code, "SendQueueFull") == 0 || std::strcmp(code, "SendQueueStopped") == 0) {
+        return code;
+    }
+    // Core shares ClientError with the transport. Only label known local preparation failures.
+    if (std::strcmp(code, "ClientError") == 0 && error->error_message) {
+        if (std::strcmp(error->error_message, "compress failed") == 0) return "BATCH_COMPRESSION_FAILED";
+        if (std::strcmp(error->error_message, "unsupported compress_type") == 0) return "BATCH_UNSUPPORTED_CODEC";
+        if (std::strcmp(error->error_message, "invalid task") == 0) return "BATCH_INVALID_TASK";
+    }
+    if (std::strcmp(code, "ProducerClosed") == 0 && error->error_message
+        && (std::strcmp(error->error_message, "producer stopped while preparing WAL batch") == 0
+            || std::strcmp(error->error_message, "producer closed while waiting for buffer budget") == 0
+            || std::strcmp(error->error_message, "buffer budget exceeded before compression") == 0)) {
+        return "BATCH_PRODUCER_CLOSED";
+    }
+    return nullptr;
+}
+
+void bridge_on_completion_with_errors(ve_tls_result result, size_t log_bytes, size_t compressed_bytes,
+    const ve_tls_error * error, const unsigned char * raw_buffer, void * user, int64_t start_id, int64_t end_id) {
+    auto * state = static_cast<JniHttpBridgeState *>(user);
+    const bool from_sender_diagnostic = g_last_sender_attempt_diagnostic.active
+        && g_last_sender_attempt_diagnostic.state == state
+        && g_last_sender_attempt_diagnostic.start_id == start_id
+        && g_last_sender_attempt_diagnostic.end_id == end_id;
+    if (g_last_sender_attempt_diagnostic.state == state) {
+        g_last_sender_attempt_diagnostic.active = false;
+    }
+    if (result == VE_TLS_DROP_ERROR) {
+        const char * reason = local_batch_failure(error, compressed_bytes, from_sender_diagnostic);
+        if (reason) {
+            DeliveryErrorFields fields;
+            fields.error_code = error->error_code;
+            fields.native_code = result;
+            fields.start_id = start_id;
+            fields.end_id = end_id;
+            const char * disposition = "DISCARDED";
+            if (state->persistent) {
+                // WalRereadFailed means the WAL frame could not be read/verified (missing segment,
+                // generation change, or I/O error), so the SDK cannot confirm it is still in WAL.
+                disposition = (is_integrity_error(error->error_code)
+                    && std::strcmp(error->error_code, "WalRereadFailed") != 0)
+                    ? "RETAINED_IN_WAL"
+                    : "UNCONFIRMED";
+            }
+            dispatch_delivery_error(state, "BATCH", disposition, reason, fields);
+        }
+    }
+    if (state->completion) {
+        bridge_on_send_done_v2(result, log_bytes, compressed_bytes, error, raw_buffer,
+            state->completion, start_id, end_id);
+    }
+}
+
 int bridge_do_request(
     ve_tls_http_client * client,
     const ve_tls_http_request * req,
@@ -793,7 +1175,13 @@ int bridge_do_request(
                     env->ExceptionClear();
                     set_bridge_error(env, state, resp, throwable);
                 } else {
-                    jobject response = env->CallObjectMethod(state->bridge, state->execute, request);
+                    jlong attempt_id = 0;
+                    if (g_current_error_attempt.state == state) {
+                        attempt_id = static_cast<jlong>(g_current_error_attempt.attempt_id);
+                        g_current_error_attempt.state = nullptr;
+                        g_current_error_attempt.attempt_id = 0;
+                    }
+                    jobject response = env->CallObjectMethod(state->bridge, state->execute, request, attempt_id);
                     if (env->ExceptionCheck()) {
                         jthrowable throwable = env->ExceptionOccurred();
                         env->ExceptionClear();
@@ -908,7 +1296,9 @@ Java_com_volcengine_tls_android_producer_internal_JniNativeProducerBridge_native
     jobjectArray log_tag_values,
     jint log_tag_count,
     jobject callback_dispatcher,
+    jobject error_dispatcher,
     jboolean retry_transient_http_responses,
+    jboolean rewrite_log_time_to_send_time,
     jintArray failure_status
 ) {
     ScopedUtfChars endpoint_chars(env, endpoint);
@@ -922,7 +1312,7 @@ Java_com_volcengine_tls_android_producer_internal_JniNativeProducerBridge_native
     ScopedUtfChars source_chars(env, source);
     ScopedUtfChars hash_key_chars(env, hash_key);
     ScopedUtfChars persistent_file_path_chars(env, persistent_file_path);
-    JniHttpBridgeState * http_bridge_state = create_http_bridge_state(env);
+    JniHttpBridgeState * http_bridge_state = create_http_bridge_state(env, error_dispatcher);
     if (http_bridge_state == nullptr) {
         return 0;
     }
@@ -999,6 +1389,13 @@ Java_com_volcengine_tls_android_producer_internal_JniNativeProducerBridge_native
         return report_create_failure(env, failure_status, VE_TLS_CREATE_INVALID_CONFIG);
     }
     config.retry_transient_http_errors = retry_transient_http_responses == JNI_TRUE ? 1 : 0;
+    config.rewrite_log_time_on_send = rewrite_log_time_to_send_time == JNI_TRUE ? 1 : 0;
+    if (error_dispatcher != nullptr) {
+        http_bridge_state->persistent = config.use_persistent != 0;
+        config.metrics_sink = {bridge_on_error_metric, http_bridge_state};
+        config.delivery_diagnostic = bridge_on_delivery_with_errors;
+        config.delivery_diagnostic_param = http_bridge_state;
+    }
     ve_tls_create_status create_status = VE_TLS_CREATE_FAILED;
     ve_tls_producer * producer = config.use_persistent
         ? ve_tls_producer_create_exclusive_persistence_with_status(&config, sizeof(config), &create_status)
@@ -1024,7 +1421,6 @@ Java_com_volcengine_tls_android_producer_internal_JniNativeProducerBridge_native
         return 0;
     }
     if (callback_state != nullptr) {
-        ve_tls_producer_set_send_done_v2(producer, bridge_on_send_done_v2, callback_state);
         if (!remember_callback_state(producer, callback_state)) {
             JniHttpBridgeState * state = forget_http_bridge_state(producer);
             ve_tls_android_runtime_options cleanup_runtime = runtime;
@@ -1033,6 +1429,12 @@ Java_com_volcengine_tls_android_producer_internal_JniNativeProducerBridge_native
             destroy_http_bridge_state(state);
             return 0;
         }
+    }
+    if (error_dispatcher != nullptr) {
+        http_bridge_state->completion = callback_state;
+        ve_tls_producer_set_send_done_v2(producer, bridge_on_completion_with_errors, http_bridge_state);
+    } else if (callback_state != nullptr) {
+        ve_tls_producer_set_send_done_v2(producer, bridge_on_send_done_v2, callback_state);
     }
 
     if (ve_tls_android_binding_after_create(producer, &runtime) != VE_TLS_OK) {
